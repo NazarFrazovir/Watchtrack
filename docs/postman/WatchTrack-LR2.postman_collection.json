@@ -1,0 +1,688 @@
+{
+  "info": {
+    "name": "WatchTrack — ЛР2 Cross-Instance Consistency",
+    "description": "Ланцюжок запитів чергується між api-1 (:8001) і api-2 (:8002) без sticky sessions. Запуск: Run collection. Кожен запит перевіряє заголовок X-Instance-ID.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "0. [LB] Round-robin: GET /health (запусти кілька разів — інстанс чергується)",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{lb}}/health",
+          "host": [
+            "{{lb}}"
+          ],
+          "path": [
+            "health"
+          ]
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "console.log(\"X-Instance-ID:\", pm.response.headers.get(\"X-Instance-ID\"));",
+              "pm.test(\"200 OK\", () => pm.response.to.have.status(200));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "1. [api-1] POST /users — реєстрація",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{api1}}/api/v1/users",
+          "host": [
+            "{{api1}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "users"
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"username\": \"{{username}}\",\n  \"email\": \"{{username}}@example.com\",\n  \"password\": \"{{password}}\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Обробив api-1 (X-Instance-ID)\", () => pm.expect(pm.response.headers.get(\"X-Instance-ID\")).to.eql(\"api-1\"));",
+              "pm.test(\"201 Created\", () => pm.response.to.have.status(201));"
+            ]
+          }
+        },
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.collectionVariables.set(\"username\", \"pm_\" + Date.now().toString().slice(-7));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "2. [api-2] POST /auth/login — сесія в Redis",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{api2}}/api/v1/auth/login",
+          "host": [
+            "{{api2}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "auth",
+            "login"
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Обробив api-2 (X-Instance-ID)\", () => pm.expect(pm.response.headers.get(\"X-Instance-ID\")).to.eql(\"api-2\"));",
+              "pm.test(\"200 OK\", () => pm.response.to.have.status(200));",
+              "pm.collectionVariables.set(\"token\", pm.response.json().access_token);",
+              "pm.test(\"Сесію видав api-2\", () => pm.expect(pm.response.json().issued_by).to.eql(\"api-2\"));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. [api-1] GET /auth/me — сесію від api-2 приймає api-1",
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{token}}"
+          }
+        ],
+        "url": {
+          "raw": "{{api1}}/api/v1/auth/me",
+          "host": [
+            "{{api1}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "auth",
+            "me"
+          ]
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Обробив api-1 (X-Instance-ID)\", () => pm.expect(pm.response.headers.get(\"X-Instance-ID\")).to.eql(\"api-1\"));",
+              "pm.test(\"200 OK\", () => pm.response.to.have.status(200));",
+              "pm.test(\"session.created_by = api-2\", () => pm.expect(pm.response.json().session.created_by).to.eql(\"api-2\"));",
+              "pm.test(\"served_by = api-1\", () => pm.expect(pm.response.json().served_by).to.eql(\"api-1\"));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "4. [api-2] PUT /me/titles/{{movieId}} — оцінка 9",
+      "request": {
+        "method": "PUT",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          },
+          {
+            "key": "Authorization",
+            "value": "Bearer {{token}}"
+          }
+        ],
+        "url": {
+          "raw": "{{api2}}/api/v1/me/titles/{{movieId}}",
+          "host": [
+            "{{api2}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "me",
+            "titles",
+            "{{movieId}}"
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"status\": \"completed\",\n  \"rating\": 9\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Обробив api-2 (X-Instance-ID)\", () => pm.expect(pm.response.headers.get(\"X-Instance-ID\")).to.eql(\"api-2\"));",
+              "pm.test(\"201 або 200\", () => pm.expect(pm.response.code).to.be.oneOf([200, 201]));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "5. [api-1] GET /me/titles — бачить оцінку 9",
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{token}}"
+          }
+        ],
+        "url": {
+          "raw": "{{api1}}/api/v1/me/titles",
+          "host": [
+            "{{api1}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "me",
+            "titles"
+          ]
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Обробив api-1 (X-Instance-ID)\", () => pm.expect(pm.response.headers.get(\"X-Instance-ID\")).to.eql(\"api-1\"));",
+              "const it = pm.response.json().items.find(i => i.title.id == pm.collectionVariables.get(\"movieId\"));",
+              "pm.test(\"rating = 9\", () => pm.expect(it.rating).to.eql(9));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "6. [api-2] PUT /me/titles/{{movieId}} — змінити на 7",
+      "request": {
+        "method": "PUT",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          },
+          {
+            "key": "Authorization",
+            "value": "Bearer {{token}}"
+          }
+        ],
+        "url": {
+          "raw": "{{api2}}/api/v1/me/titles/{{movieId}}",
+          "host": [
+            "{{api2}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "me",
+            "titles",
+            "{{movieId}}"
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"status\": \"completed\",\n  \"rating\": 7\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Обробив api-2 (X-Instance-ID)\", () => pm.expect(pm.response.headers.get(\"X-Instance-ID\")).to.eql(\"api-2\"));",
+              "pm.test(\"200 OK\", () => pm.response.to.have.status(200));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "7. [api-1] GET /me/titles — бачить оцінку 7",
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{token}}"
+          }
+        ],
+        "url": {
+          "raw": "{{api1}}/api/v1/me/titles",
+          "host": [
+            "{{api1}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "me",
+            "titles"
+          ]
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Обробив api-1 (X-Instance-ID)\", () => pm.expect(pm.response.headers.get(\"X-Instance-ID\")).to.eql(\"api-1\"));",
+              "const it = pm.response.json().items.find(i => i.title.id == pm.collectionVariables.get(\"movieId\"));",
+              "pm.test(\"rating = 7\", () => pm.expect(it.rating).to.eql(7));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "8. [api-2] GET /titles/{{seriesId}}/seasons/1 — взяти id першої серії",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{api2}}/api/v1/titles/{{seriesId}}/seasons/1",
+          "host": [
+            "{{api2}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "titles",
+            "{{seriesId}}",
+            "seasons",
+            "1"
+          ]
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Обробив api-2 (X-Instance-ID)\", () => pm.expect(pm.response.headers.get(\"X-Instance-ID\")).to.eql(\"api-2\"));",
+              "pm.collectionVariables.set(\"episodeId\", pm.response.json().episodes[0].id);",
+              "pm.test(\"200 OK\", () => pm.response.to.have.status(200));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "9. [api-1] POST /me/episodes/{{episodeId}}/watch — відмітити серію",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{token}}"
+          }
+        ],
+        "url": {
+          "raw": "{{api1}}/api/v1/me/episodes/{{episodeId}}/watch",
+          "host": [
+            "{{api1}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "me",
+            "episodes",
+            "{{episodeId}}",
+            "watch"
+          ]
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Обробив api-1 (X-Instance-ID)\", () => pm.expect(pm.response.headers.get(\"X-Instance-ID\")).to.eql(\"api-1\"));",
+              "pm.test(\"201 Created\", () => pm.response.to.have.status(201));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "10. [api-2] GET /me/titles/{{seriesId}}/progress — прогрес бачить інший вузол",
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{token}}"
+          }
+        ],
+        "url": {
+          "raw": "{{api2}}/api/v1/me/titles/{{seriesId}}/progress",
+          "host": [
+            "{{api2}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "me",
+            "titles",
+            "{{seriesId}}",
+            "progress"
+          ]
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Обробив api-2 (X-Instance-ID)\", () => pm.expect(pm.response.headers.get(\"X-Instance-ID\")).to.eql(\"api-2\"));",
+              "pm.test(\"watched_episodes = 1\", () => pm.expect(pm.response.json().watched_episodes).to.eql(1));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "11. [api-2] POST /me/episodes/{{episodeId}}/watch — повтор не дублює",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{token}}"
+          }
+        ],
+        "url": {
+          "raw": "{{api2}}/api/v1/me/episodes/{{episodeId}}/watch",
+          "host": [
+            "{{api2}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "me",
+            "episodes",
+            "{{episodeId}}",
+            "watch"
+          ]
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Обробив api-2 (X-Instance-ID)\", () => pm.expect(pm.response.headers.get(\"X-Instance-ID\")).to.eql(\"api-2\"));",
+              "pm.test(\"200 (вже відмічено)\", () => pm.response.to.have.status(200));",
+              "pm.test(\"episodes_marked = 0\", () => pm.expect(pm.response.json().episodes_marked).to.eql(0));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "12. [api-1] GET /trending — кладе в спільний кеш",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{api1}}/api/v1/trending?days=30&limit=5",
+          "host": [
+            "{{api1}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "trending"
+          ],
+          "query": [
+            {
+              "key": "days",
+              "value": "30"
+            },
+            {
+              "key": "limit",
+              "value": "5"
+            }
+          ]
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Обробив api-1 (X-Instance-ID)\", () => pm.expect(pm.response.headers.get(\"X-Instance-ID\")).to.eql(\"api-1\"));",
+              "console.log(\"X-Cache:\", pm.response.headers.get(\"X-Cache\"));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "13. [api-2] GET /trending — HIT зі спільного кешу",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{api2}}/api/v1/trending?days=30&limit=5",
+          "host": [
+            "{{api2}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "trending"
+          ],
+          "query": [
+            {
+              "key": "days",
+              "value": "30"
+            },
+            {
+              "key": "limit",
+              "value": "5"
+            }
+          ]
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Обробив api-2 (X-Instance-ID)\", () => pm.expect(pm.response.headers.get(\"X-Instance-ID\")).to.eql(\"api-2\"));",
+              "pm.test(\"X-Cache = HIT\", () => pm.expect(pm.response.headers.get(\"X-Cache\")).to.eql(\"HIT\"));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "14. [api-1] POST /auth/logout",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{token}}"
+          }
+        ],
+        "url": {
+          "raw": "{{api1}}/api/v1/auth/logout",
+          "host": [
+            "{{api1}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "auth",
+            "logout"
+          ]
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Обробив api-1 (X-Instance-ID)\", () => pm.expect(pm.response.headers.get(\"X-Instance-ID\")).to.eql(\"api-1\"));",
+              "pm.test(\"204 No Content\", () => pm.response.to.have.status(204));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "15. [api-2] GET /auth/me — після logout токен недійсний і тут",
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{token}}"
+          }
+        ],
+        "url": {
+          "raw": "{{api2}}/api/v1/auth/me",
+          "host": [
+            "{{api2}}"
+          ],
+          "path": [
+            "api",
+            "v1",
+            "auth",
+            "me"
+          ]
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Обробив api-2 (X-Instance-ID)\", () => pm.expect(pm.response.headers.get(\"X-Instance-ID\")).to.eql(\"api-2\"));",
+              "pm.test(\"401 Unauthorized\", () => pm.response.to.have.status(401));"
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "variable": [
+    {
+      "key": "lb",
+      "value": "http://localhost:8000"
+    },
+    {
+      "key": "api1",
+      "value": "http://localhost:8001"
+    },
+    {
+      "key": "api2",
+      "value": "http://localhost:8002"
+    },
+    {
+      "key": "username",
+      "value": ""
+    },
+    {
+      "key": "password",
+      "value": "postman-123"
+    },
+    {
+      "key": "token",
+      "value": ""
+    },
+    {
+      "key": "movieId",
+      "value": "6"
+    },
+    {
+      "key": "seriesId",
+      "value": "2"
+    },
+    {
+      "key": "episodeId",
+      "value": ""
+    }
+  ]
+}

@@ -3,7 +3,7 @@
 import asyncio
 from logging.config import fileConfig
 
-from sqlalchemy import pool
+from sqlalchemy import pool, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
@@ -32,9 +32,16 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
+# Довільне, але стале число — ключ розподіленого блокування міграцій.
+MIGRATION_LOCK_ID = 7_400_001
+
+
 def do_run_migrations(connection: Connection) -> None:
     context.configure(connection=connection, target_metadata=target_metadata)
     with context.begin_transaction():
+        # Якщо міграції одночасно запустять кілька вузлів, вони виконаються по черзі:
+        # блокування живе в PostgreSQL, а не в пам'яті процесу, тож працює між контейнерами.
+        connection.execute(text("SELECT pg_advisory_xact_lock(:lock_id)"), {"lock_id": MIGRATION_LOCK_ID})
         context.run_migrations()
 
 

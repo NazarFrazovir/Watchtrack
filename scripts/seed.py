@@ -1,17 +1,21 @@
-"""Демо-дані для захисту: 10 тайтлів, 3 користувачі, трохи активності.
+"""Демо-дані для захисту: 10 тайтлів, 3 користувачі (пароль `watchtrack`), трохи активності.
 
 Запуск:  python -m scripts.seed
-Повторний запуск безпечний — якщо каталог не порожній, скрипт нічого не робить.
+Повторний запуск безпечний:
+  * якщо каталог не порожній — тайтли не дублюються;
+  * демо-користувачам без пароля (створеним ще в ЛР1) встановлюється пароль;
+  * одночасний запуск з кількох вузлів серіалізується блокуванням у PostgreSQL.
 """
 
 import asyncio
 import logging
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from app.database import SessionFactory, engine
-from app.models import Season, Title, TitleType, WatchStatus
+from app.models import Season, Title, TitleType, User, WatchStatus
 from app.schemas import EpisodeIn, SeasonIn, TitleCreate, UserCreate, UserTitleUpsert
+from app.security import hash_password
 from app.services import titles, tracking, users
 
 logger = logging.getLogger("watchtrack.seed")
@@ -143,17 +147,37 @@ CATALOG = [
     ),
 ]
 
+DEMO_PASSWORD = "watchtrack"
+SEED_LOCK_ID = 7_400_002
+
 USERS = [
-    UserCreate(username="alex", email="alex@example.com", display_name="Олексій"),
-    UserCreate(username="maria", email="maria@example.com", display_name="Марія"),
-    UserCreate(username="ivan", email="ivan@example.com", display_name="Іван"),
+    UserCreate(username="alex", email="alex@example.com", display_name="Олексій", password=DEMO_PASSWORD),
+    UserCreate(username="maria", email="maria@example.com", display_name="Марія", password=DEMO_PASSWORD),
+    UserCreate(username="ivan", email="ivan@example.com", display_name="Іван", password=DEMO_PASSWORD),
 ]
+
+
+async def ensure_demo_passwords() -> None:
+    """Користувачі з ЛР1 не мали пароля — без цього вони не змогли б увійти після оновлення."""
+    async with SessionFactory() as session:
+        updated = 0
+        for demo in USERS:
+            # Окремий хеш (і окрема сіль) для кожного користувача.
+            result = await session.execute(
+                update(User)
+                .where(User.username == demo.username, User.password_hash.is_(None))
+                .values(password_hash=hash_password(DEMO_PASSWORD))
+            )
+            updated += result.rowcount
+        await session.commit()
+        if updated:
+            logger.info("Set demo password for %d existing user(s)", updated)
 
 
 async def seed() -> None:
     async with SessionFactory() as session:
         if await session.scalar(select(func.count(Title.id))):
-            logger.info("Catalog is not empty — seed skipped")
+            logger.info("Catalog is not empty — catalog seed skipped")
             return
 
         ids = {}
@@ -203,7 +227,15 @@ async def seed() -> None:
 async def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     try:
-        await seed()
+        # Сесійне advisory-блокування на окремому з'єднанні: другий паралельний запуск чекає,
+        # а потім бачить заповнений каталог і нічого не дублює.
+        async with engine.connect() as lock_conn:
+            await lock_conn.execute(select(func.pg_advisory_lock(SEED_LOCK_ID)))
+            try:
+                await seed()
+                await ensure_demo_passwords()
+            finally:
+                await lock_conn.execute(select(func.pg_advisory_unlock(SEED_LOCK_ID)))
     finally:
         await engine.dispose()
 

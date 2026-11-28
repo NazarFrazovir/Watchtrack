@@ -3,7 +3,7 @@ from typing import Annotated
 from fastapi import APIRouter, Path, Query, Response, status
 
 from app.models import TitleType
-from app.routers.common import ERR_404, ERR_409, ERR_422, Limit, Offset, SessionDep
+from app.routers.common import ERR_404, ERR_409, ERR_422, Limit, Offset, RedisDep, SessionDep
 from app.schemas import (
     EpisodeIn,
     EpisodeOut,
@@ -120,11 +120,19 @@ async def add_episode(
     return await titles_service.add_episode(session, title_id, number, data)
 
 
-@router.get("/trending", response_model=TrendingOut, summary="Популярне за останні N днів")
+@router.get(
+    "/trending",
+    response_model=TrendingOut,
+    summary="Популярне за останні N днів (спільний кеш у Redis, заголовок X-Cache)",
+)
 async def trending(
     session: SessionDep,
+    redis: RedisDep,
+    response: Response,
     days: Annotated[int, Query(ge=1, le=30)] = 7,
     limit: Annotated[int, Query(ge=1, le=50)] = 10,
     type: Annotated[TitleType | None, Query()] = None,  # noqa: A002
 ) -> TrendingOut:
-    return await stats_service.get_trending(session, days, limit, type)
+    result, cache_status = await stats_service.get_trending(session, redis, days, limit, type)
+    response.headers["X-Cache"] = cache_status
+    return result

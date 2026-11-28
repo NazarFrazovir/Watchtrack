@@ -1,6 +1,7 @@
 """Каталог: фільми, серіали, сезони, серії."""
 
-from typing import Literal
+from types import MappingProxyType
+from typing import Final, Literal
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,12 +21,15 @@ from app.schemas import (
 
 TitleSort = Literal["name", "-year", "year", "-created"]
 
-_SORTS = {
-    "name": (Title.name.asc(), Title.id.asc()),
-    "year": (Title.year.asc().nulls_last(), Title.id.asc()),
-    "-year": (Title.year.desc().nulls_last(), Title.id.asc()),
-    "-created": (Title.created_at.desc(), Title.id.desc()),
-}
+# MappingProxyType — словник лише для читання: змінити його під час запиту неможливо.
+_SORTS: Final = MappingProxyType(
+    {
+        "name": (Title.name.asc(), Title.id.asc()),
+        "year": (Title.year.asc().nulls_last(), Title.id.asc()),
+        "-year": (Title.year.desc().nulls_last(), Title.id.asc()),
+        "-created": (Title.created_at.desc(), Title.id.desc()),
+    }
+)
 
 
 def _build_season(data: SeasonIn) -> Season:

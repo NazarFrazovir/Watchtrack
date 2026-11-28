@@ -31,6 +31,9 @@ class UserCreate(BaseModel):
     username: str = Field(min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_]+$")
     email: str = Field(max_length=255, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
     display_name: str | None = Field(default=None, max_length=64)
+    password: str = Field(
+        min_length=8, max_length=128, description="Пароль для входу (зберігається лише хеш)"
+    )
 
     @field_validator("email")
     @classmethod
@@ -44,6 +47,37 @@ class UserOut(ORMModel):
     email: str
     display_name: str | None
     created_at: datetime
+
+
+# ---------- Auth / sessions ----------
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=32)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class SessionInfo(BaseModel):
+    """Дані сесії, що зберігаються в Redis (а не в пам'яті процесу)."""
+
+    user_id: int
+    created_at: datetime
+    created_by: str = Field(description="Інстанс, який видав сесію")
+
+
+class LoginResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_in: int = Field(description="Секунд до завершення сесії (TTL ковзний)")
+    user: UserOut
+    issued_by: str = Field(description="Інстанс, який обробив вхід")
+
+
+class MeResponse(BaseModel):
+    user: UserOut
+    session: SessionInfo
+    session_expires_in: int
+    served_by: str = Field(description="Інстанс, який обробив цей запит")
 
 
 # ---------- Catalog ----------

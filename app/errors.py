@@ -10,6 +10,7 @@ from fastapi import FastAPI, Request, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from redis.exceptions import RedisError
 from sqlalchemy.exc import IntegrityError
 
 logger = logging.getLogger("watchtrack.errors")
@@ -19,9 +20,10 @@ class AppError(Exception):
     status_code = status.HTTP_400_BAD_REQUEST
     code = "bad_request"
 
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, headers: dict[str, str] | None = None) -> None:
         super().__init__(message)
         self.message = message
+        self.headers = headers
 
 
 class NotFoundError(AppError):
@@ -39,17 +41,39 @@ class BusinessRuleError(AppError):
     code = "business_rule_violation"
 
 
-def _error(status_code: int, code: str, message: str, details: object = None) -> JSONResponse:
+class UnauthorizedError(AppError):
+    status_code = status.HTTP_401_UNAUTHORIZED
+    code = "unauthorized"
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, headers={"WWW-Authenticate": "Bearer"})
+
+
+class TooManyRequestsError(AppError):
+    status_code = status.HTTP_429_TOO_MANY_REQUESTS
+    code = "too_many_requests"
+
+    def __init__(self, message: str, retry_after: int) -> None:
+        super().__init__(message, headers={"Retry-After": str(max(retry_after, 1))})
+
+
+def _error(
+    status_code: int,
+    code: str,
+    message: str,
+    details: object = None,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
     body: dict = {"code": code, "message": message}
     if details is not None:
         body["details"] = details
-    return JSONResponse(status_code=status_code, content={"error": body})
+    return JSONResponse(status_code=status_code, content={"error": body}, headers=headers)
 
 
 def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)
     async def handle_app_error(_: Request, exc: AppError) -> JSONResponse:
-        return _error(exc.status_code, exc.code, exc.message)
+        return _error(exc.status_code, exc.code, exc.message, headers=exc.headers)
 
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
@@ -65,6 +89,17 @@ def register_exception_handlers(app: FastAPI) -> None:
         # Спрацьовує при гонках, які не відловила перевірка в сервісі (наприклад, дубль username).
         logger.warning("Integrity error: %s", exc.orig)
         return _error(status.HTTP_409_CONFLICT, "conflict", "Data constraint violation")
+
+    @app.exception_handler(RedisError)
+    async def handle_redis_error(_: Request, exc: RedisError) -> JSONResponse:
+        # Сховище сесій недоступне: чесно повертаємо 503, а не «тихо» тримаємо сесії в пам'яті процесу.
+        logger.error("Redis unavailable: %s", exc)
+        return _error(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "state_store_unavailable",
+            "Shared state store (Redis) is unavailable, retry later",
+            headers={"Retry-After": "5"},
+        )
 
     @app.exception_handler(Exception)
     async def handle_unexpected(_: Request, exc: Exception) -> JSONResponse:

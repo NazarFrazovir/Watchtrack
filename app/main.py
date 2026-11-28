@@ -1,6 +1,7 @@
 """Точка входу FastAPI-застосунку WatchTrack."""
 
 import logging
+import os
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -10,40 +11,52 @@ from fastapi import APIRouter, FastAPI, Request, Response
 from app.config import get_settings
 from app.database import engine
 from app.errors import register_exception_handlers
-from app.routers import health, titles, tracking, users
+from app.redis_client import redis
+from app.routers import auth, health, me, titles, tracking, users
 
 settings = get_settings()
 logging.basicConfig(
     level=settings.log_level,
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    format=f"%(asctime)s [{settings.instance_id}] %(levelname)s %(name)s: %(message)s",
 )
+logger = logging.getLogger("watchtrack")
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    logger.info("Instance %s (pid %s) started", settings.instance_id, os.getpid())
     yield
-    await engine.dispose()  # коректно закриваємо пул з'єднань при зупинці
+    # Graceful shutdown: закриваємо пули з'єднань. Бізнес-стану в пам'яті немає — зберігати нічого.
+    await redis.aclose()
+    await engine.dispose()
 
 
 app = FastAPI(
     title="WatchTrack API",
-    version="0.1.0",
-    description="Трекер фільмів і серіалів. Базовий прототип (ЛР1, Інженерія високонавантажених систем).",
+    version="0.2.0",
+    description=(
+        "Трекер фільмів і серіалів. ЛР2: stateless-архітектура — сесії, кеш і лічильники винесено в Redis, "
+        "кожен інстанс взаємозамінний. Заголовок X-Instance-ID показує, який вузол обробив запит."
+    ),
     lifespan=lifespan,
 )
 register_exception_handlers(app)
 
 
 @app.middleware("http")
-async def add_process_time(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
-    """Час обробки запиту в заголовку X-Process-Time-Ms — база для майбутніх метрик."""
+async def instance_headers(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+    """X-Instance-ID — який вузол обробив запит; X-Worker-PID — який процес усередині нього."""
     started = time.perf_counter()
     response = await call_next(request)
+    response.headers["X-Instance-ID"] = settings.instance_id
+    response.headers["X-Worker-PID"] = str(os.getpid())
     response.headers["X-Process-Time-Ms"] = f"{(time.perf_counter() - started) * 1000:.1f}"
     return response
 
 
 api_v1 = APIRouter(prefix="/api/v1")
+api_v1.include_router(auth.router)
+api_v1.include_router(me.router)
 api_v1.include_router(users.router)
 api_v1.include_router(titles.router)
 api_v1.include_router(tracking.router)

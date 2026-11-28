@@ -1,17 +1,46 @@
 name: watchtrack
 
+# Спільні налаштування для всіх stateless-інстансів API.
+x-api-env: &api-env
+  DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-watchtrack}:${POSTGRES_PASSWORD:-watchtrack}@db:5432/${POSTGRES_DB:-watchtrack}
+  REDIS_URL: redis://:${REDIS_PASSWORD:-watchtrack}@redis:6379/0
+  DB_POOL_SIZE: ${DB_POOL_SIZE:-10}
+  DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
+  WEB_CONCURRENCY: ${WEB_CONCURRENCY:-1}
+  SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-86400}
+  TRENDING_CACHE_TTL_SECONDS: ${TRENDING_CACHE_TTL_SECONDS:-60}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
+x-api: &api
+  image: watchtrack-api:latest
+  pull_policy: never            # образ збирає сервіс migrate, інстанси використовують той самий
+  command: ["api"]
+  restart: unless-stopped
+  depends_on:
+    migrate:
+      condition: service_completed_successfully   # міграції виконані РІВНО один раз до старту інстансів
+    redis:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
+    interval: 10s
+    timeout: 5s
+    retries: 3
+    start_period: 15s
+
 services:
   db:
     image: postgres:16-alpine
+    container_name: wt-db
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-watchtrack}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-watchtrack}
       POSTGRES_DB: ${POSTGRES_DB:-watchtrack}
     volumes:
-      - pgdata:/var/lib/postgresql/data   # дані переживають перезапуск і видалення контейнера
+      - pgdata:/var/lib/postgresql/data
     ports:
-      - "${DB_PORT:-5433}:5432"           # 5433 зовні, щоб не конфліктувати з локальним PostgreSQL
+      - "${DB_PORT:-5433}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
@@ -20,33 +49,105 @@ services:
     networks:
       - backend
 
-  api:
-    build: .
+  redis:
+    image: redis:7-alpine
+    container_name: wt-redis
     restart: unless-stopped
+    # AOF: сесії переживають перезапуск самого Redis (fsync раз на секунду).
+    # requirepass: порт прокинуто на хост, тож без пароля Redis не лишаємо.
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--requirepass", "${REDIS_PASSWORD:-watchtrack}"]
+    volumes:
+      - redisdata:/data
+    ports:
+      - "${REDIS_PORT:-6380}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-watchtrack}", "--no-auth-warning", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - backend
+
+  # Одноразова задача: міграції + демо-дані. Завершується з кодом 0 — після цього стартують API.
+  migrate:
+    build: .
+    image: watchtrack-api:latest
+    command: ["migrate"]
+    restart: "no"
     environment:
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-watchtrack}:${POSTGRES_PASSWORD:-watchtrack}@db:5432/${POSTGRES_DB:-watchtrack}
-      DB_POOL_SIZE: ${DB_POOL_SIZE:-10}
-      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
-      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}
+      <<: *api-env
       SEED_DEMO_DATA: ${SEED_DEMO_DATA:-true}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
     depends_on:
       db:
-        condition: service_healthy        # API стартує лише коли БД готова приймати з'єднання
+        condition: service_healthy
+    networks:
+      - backend
+
+  api-1:
+    <<: *api
+    container_name: wt-api-1
+    hostname: api-1
+    environment:
+      <<: *api-env
+      INSTANCE_ID: api-1
     ports:
-      - "${API_PORT:-8000}:8000"
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 20s
+      - "${API1_PORT:-8001}:8000"     # прямий доступ до інстансу — для перевірки cross-instance
+    networks:
+      backend:
+        ipv4_address: 172.28.5.11
+
+  api-2:
+    <<: *api
+    container_name: wt-api-2
+    hostname: api-2
+    environment:
+      <<: *api-env
+      INSTANCE_ID: api-2
+    ports:
+      - "${API2_PORT:-8002}:8000"
+    networks:
+      backend:
+        ipv4_address: 172.28.5.12
+
+  lb:
+    build: ./docker/nginx            # nginx:1.27-alpine + наш nginx.conf
+    image: watchtrack-lb:latest
+    container_name: wt-lb
+    restart: unless-stopped
+    ports:
+      - "${API_PORT:-8000}:80"          # головна точка входу: http://localhost:8000
+    depends_on:
+      - api-1
+      - api-2
+    networks:
+      - backend
+
+  # Інструменти перевірки (не стартують з `up`). Однаково на Mac і Windows:
+  #   docker compose run --rm tester                              — cross-instance consistency
+  #   docker compose run --rm tester scripts.resilience_test      — падіння інстансу
+  #   docker compose run --rm tester scripts.state_audit          — аудит стану в коді
+  tester:
+    image: watchtrack-api:latest
+    pull_policy: never
+    profiles: ["tools"]
+    entrypoint: ["python", "-m"]
+    command: ["scripts.consistency_check"]
+    environment:
+      LB_URL: http://lb
+      API1_URL: http://api-1:8000
+      API2_URL: http://api-2:8000
+      PYTHONUNBUFFERED: "1"
+    tty: true
     networks:
       - backend
 
 volumes:
   pgdata:
+  redisdata:
 
 networks:
   backend:
     driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.5.0/24

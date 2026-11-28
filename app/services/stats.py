@@ -1,15 +1,25 @@
 """Аналітика: статистика користувача та тренди. Це найважчі запити системи."""
 
+import logging
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy import desc, distinct, func, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.models import Episode, EpisodeWatch, Season, Title, TitleType, UserTitle, WatchStatus
 from app.schemas import TitleOut, TrendingItem, TrendingOut, UserStats
 from app.services.users import get_user_or_404
 
 ACTIVE_STATUSES = (WatchStatus.WATCHING, WatchStatus.COMPLETED)
+TRENDING_CACHE_PREFIX = "cache:trending:v1:"
+
+CacheStatus = Literal["HIT", "MISS", "BYPASS"]
+
+logger = logging.getLogger("watchtrack.stats")
 
 
 async def get_user_stats(session: AsyncSession, user_id: int) -> UserStats:
@@ -65,12 +75,39 @@ async def get_user_stats(session: AsyncSession, user_id: int) -> UserStats:
 
 
 async def get_trending(
+    session: AsyncSession, redis: Redis, days: int, limit: int, title_type: TitleType | None
+) -> tuple[TrendingOut, CacheStatus]:
+    """Тренди через спільний кеш у Redis (cache-aside, TTL).
+
+    Кеш один на всі інстанси: результат, порахований api-1, одразу віддає і api-2.
+    Локальний кеш у пам'яті процесу дав би N різних версій трендів і N× навантаження на БД.
+    Якщо Redis недоступний — рахуємо напряму з БД (деградація без відмови).
+    """
+    key = f"{TRENDING_CACHE_PREFIX}{days}:{limit}:{title_type.value if title_type else 'all'}"
+    try:
+        cached = await redis.get(key)
+    except RedisError as exc:
+        logger.warning("Trending cache unavailable, falling back to DB: %s", exc)
+        return await _compute_trending(session, days, limit, title_type), "BYPASS"
+
+    if cached is not None:
+        return TrendingOut.model_validate_json(cached), "HIT"
+
+    result = await _compute_trending(session, days, limit, title_type)
+    try:
+        await redis.set(key, result.model_dump_json(), ex=get_settings().trending_cache_ttl_seconds)
+    except RedisError as exc:
+        logger.warning("Failed to store trending in cache: %s", exc)
+    return result, "MISS"
+
+
+async def _compute_trending(
     session: AsyncSession, days: int, limit: int, title_type: TitleType | None
 ) -> TrendingOut:
     """Топ тайтлів за кількістю унікальних глядачів за останні `days` днів.
 
     Активність = переглянуті серії (серіали) + зміни статусу на watching/completed (фільми й серіали).
-    Запит агрегує сирі події на кожен виклик — головний кандидат на кешування (Bottleneck #1).
+    Важкий агрегат по сирих подіях (Bottleneck BN-1) — тому результат кешується.
     """
     since = datetime.now(UTC) - timedelta(days=days)
 

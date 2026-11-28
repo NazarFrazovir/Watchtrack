@@ -13,5 +13,8 @@ extend-exclude = ["alembic/versions"]
 select = ["E", "F", "W", "I", "B", "UP", "A", "BLE", "SIM", "RUF"]
 ignore = ["RUF001", "RUF002", "RUF003"]  # кирилиця в коментарях і рядках — це нормально
 
+[tool.ruff.lint.per-file-ignores]
+"scripts/*" = ["E501"]  # демо-скрипти друкують довгі пояснення українською
+
 [tool.ruff.lint.isort]
 known-first-party = ["app", "scripts"]

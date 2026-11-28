@@ -1,9 +1,12 @@
+import asyncio
+
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.errors import ConflictError, NotFoundError
 from app.models import User
 from app.schemas import UserCreate
+from app.security import hash_password
 
 
 async def get_user_or_404(session: AsyncSession, user_id: int) -> User:
@@ -21,7 +24,9 @@ async def create_user(session: AsyncSession, data: UserCreate) -> User:
         field = "username" if existing.username == data.username else "email"
         raise ConflictError(f"User with this {field} already exists")
 
-    user = User(**data.model_dump())
+    # scrypt навмисно «важкий» (~50 мс CPU) — виносимо в потік, щоб не блокувати event loop.
+    password_hash = await asyncio.to_thread(hash_password, data.password)
+    user = User(**data.model_dump(exclude={"password"}), password_hash=password_hash)
     session.add(user)
     await session.commit()
     return user

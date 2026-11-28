@@ -10,8 +10,19 @@ from app.routers.common import RedisDep, SessionDep
 router = APIRouter(tags=["health"])
 
 
-@router.get("/health", summary="Стан інстансу та його з'єднань із БД і Redis")
+@router.get("/health/live", summary="Liveness: процес живий і відповідає (без перевірки залежностей)")
+async def liveness() -> dict:
+    # Використовується Docker healthcheck. Не перевіряє БД: якщо впала БД, перезапуск
+    # інстансу не допоможе, а лише створить «шторм» рестартів.
+    return {"status": "alive", "instance": get_settings().instance_id, "pid": os.getpid()}
+
+
+@router.get("/health", summary="Readiness: чи готовий інстанс приймати трафік (БД, Redis)")
 async def health(session: SessionDep, redis: RedisDep) -> JSONResponse:
+    """Readiness-check для балансувальника (HAProxy: option httpchk GET /health).
+
+    503 → HAProxy виключає вузол з пулу; 200 → повертає.
+    """
     try:
         await session.execute(text("SELECT 1"))
         database = "ok"

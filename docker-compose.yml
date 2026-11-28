@@ -1,6 +1,12 @@
 name: watchtrack
 
-# Спільні налаштування для всіх stateless-інстансів API.
+# =====================================================================================
+# Мережі (ЛР3, інкапсуляція):
+#   edge    — «зовнішня»: лише балансувальник публікує порт на хост;
+#   backend — internal: true, ізольована: інстанси API, PostgreSQL, Redis.
+#             З хоста до них не дістатися — тільки через балансувальник.
+# =====================================================================================
+
 x-api-env: &api-env
   DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-watchtrack}:${POSTGRES_PASSWORD:-watchtrack}@db:5432/${POSTGRES_DB:-watchtrack}
   REDIS_URL: redis://:${REDIS_PASSWORD:-watchtrack}@redis:6379/0
@@ -9,24 +15,28 @@ x-api-env: &api-env
   WEB_CONCURRENCY: ${WEB_CONCURRENCY:-1}
   SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-86400}
   TRENDING_CACHE_TTL_SECONDS: ${TRENDING_CACHE_TTL_SECONDS:-60}
+  ENABLE_LAB_ENDPOINTS: ${ENABLE_LAB_ENDPOINTS:-true}
   LOG_LEVEL: ${LOG_LEVEL:-INFO}
 
 x-api: &api
   image: watchtrack-api:latest
-  pull_policy: never            # образ збирає сервіс migrate, інстанси використовують той самий
+  pull_policy: never            # образ збирає сервіс migrate, репліки використовують той самий
   command: ["api"]
   restart: unless-stopped
   depends_on:
     migrate:
-      condition: service_completed_successfully   # міграції виконані РІВНО один раз до старту інстансів
+      condition: service_completed_successfully
     redis:
       condition: service_healthy
+  # Liveness для Docker (процес живий). Readiness (/health з перевіркою БД) — для HAProxy.
   healthcheck:
-    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live', timeout=3)"]
     interval: 10s
     timeout: 5s
     retries: 3
     start_period: 15s
+  networks:
+    - backend
 
 services:
   db:
@@ -39,8 +49,6 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-watchtrack}
     volumes:
       - pgdata:/var/lib/postgresql/data
-    ports:
-      - "${DB_PORT:-5433}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
@@ -53,13 +61,10 @@ services:
     image: redis:7-alpine
     container_name: wt-redis
     restart: unless-stopped
-    # AOF: сесії переживають перезапуск самого Redis (fsync раз на секунду).
-    # requirepass: порт прокинуто на хост, тож без пароля Redis не лишаємо.
+    # AOF: сесії переживають перезапуск Redis. Пароль — захист навіть у внутрішній мережі.
     command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--requirepass", "${REDIS_PASSWORD:-watchtrack}"]
     volumes:
       - redisdata:/data
-    ports:
-      - "${REDIS_PORT:-6380}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-watchtrack}", "--no-auth-warning", "ping"]
       interval: 5s
@@ -68,7 +73,7 @@ services:
     networks:
       - backend
 
-  # Одноразова задача: міграції + демо-дані. Завершується з кодом 0 — після цього стартують API.
+  # Одноразова задача: міграції + демо-дані. Після коду 0 стартують репліки API.
   migrate:
     build: .
     image: watchtrack-api:latest
@@ -83,6 +88,9 @@ services:
     networks:
       - backend
 
+  # ----------------------------- Upstream-пул реплік ----------------------------------
+  # Однаковий образ, ізольовані життєві цикли, унікальний INSTANCE_ID.
+  # SYNTHETIC_DELAY_MS — штучна затримка вузла для експериментів (.env: API1_DELAY_MS…).
   api-1:
     <<: *api
     container_name: wt-api-1
@@ -90,11 +98,7 @@ services:
     environment:
       <<: *api-env
       INSTANCE_ID: api-1
-    ports:
-      - "${API1_PORT:-8001}:8000"     # прямий доступ до інстансу — для перевірки cross-instance
-    networks:
-      backend:
-        ipv4_address: 172.28.5.11
+      SYNTHETIC_DELAY_MS: ${API1_DELAY_MS:-0}
 
   api-2:
     <<: *api
@@ -103,29 +107,51 @@ services:
     environment:
       <<: *api-env
       INSTANCE_ID: api-2
-    ports:
-      - "${API2_PORT:-8002}:8000"
-    networks:
-      backend:
-        ipv4_address: 172.28.5.12
+      SYNTHETIC_DELAY_MS: ${API2_DELAY_MS:-0}
 
+  api-3:
+    <<: *api
+    container_name: wt-api-3
+    hostname: api-3
+    environment:
+      <<: *api-env
+      INSTANCE_ID: api-3
+      SYNTHETIC_DELAY_MS: ${API3_DELAY_MS:-0}
+
+  # Четверта репліка для scale-out «наживо»: docker compose --profile scale up -d api-4
+  # HAProxy підхоплює її автоматично (DNS), без перезапуску й зміни конфігурації.
+  api-4:
+    <<: *api
+    container_name: wt-api-4
+    hostname: api-4
+    profiles: ["scale"]
+    environment:
+      <<: *api-env
+      INSTANCE_ID: api-4
+      SYNTHETIC_DELAY_MS: ${API4_DELAY_MS:-0}
+
+  # ------------------------- Єдина точка входу (Load Balancer) -------------------------
   lb:
-    build: ./docker/nginx            # nginx:1.27-alpine + наш nginx.conf
+    build: ./docker/haproxy          # haproxy:2.8-alpine + haproxy.cfg
     image: watchtrack-lb:latest
     container_name: wt-lb
     restart: unless-stopped
+    environment:
+      LB_ALGORITHM: ${LB_ALGORITHM:-roundrobin}   # roundrobin | leastconn | weighted | source
     ports:
-      - "${API_PORT:-8000}:80"          # головна точка входу: http://localhost:8000
-    depends_on:
-      - api-1
-      - api-2
+      - "${API_PORT:-8000}:8080"                  # ЄДИНИЙ порт для клієнтів
+      - "127.0.0.1:${LB_STATS_PORT:-8404}:8404"   # сторінка статистики HAProxy (лише localhost)
     networks:
+      - edge
       - backend
 
   # Інструменти перевірки (не стартують з `up`). Однаково на Mac і Windows:
-  #   docker compose run --rm tester                              — cross-instance consistency
-  #   docker compose run --rm tester scripts.resilience_test      — падіння інстансу
-  #   docker compose run --rm tester scripts.state_audit          — аудит стану в коді
+  #   docker compose run --rm tester                              — ЛР2: cross-instance consistency
+  #   docker compose run --rm tester scripts.resilience_test      — ЛР2: падіння інстансу
+  #   docker compose run --rm tester scripts.state_audit          — ЛР2: аудит стану
+  #   docker compose run --rm tester scripts.lbctl status         — ЛР3: стан пулу, алгоритм
+  #   docker compose run --rm tester scripts.loadtest             — ЛР3: навантажувальний тест
+  #   docker compose run --rm tester scripts.lb_experiments       — ЛР3: усі експерименти + таблиці
   tester:
     image: watchtrack-api:latest
     pull_policy: never
@@ -133,9 +159,12 @@ services:
     entrypoint: ["python", "-m"]
     command: ["scripts.consistency_check"]
     environment:
-      LB_URL: http://lb
+      LB_URL: http://lb:8080
       API1_URL: http://api-1:8000
       API2_URL: http://api-2:8000
+      API3_URL: http://api-3:8000
+      HAPROXY_ADMIN: lb:9999
+      DATABASE_URL: postgresql://${POSTGRES_USER:-watchtrack}:${POSTGRES_PASSWORD:-watchtrack}@db:5432/${POSTGRES_DB:-watchtrack}
       PYTHONUNBUFFERED: "1"
     tty: true
     networks:
@@ -146,8 +175,8 @@ volumes:
   redisdata:
 
 networks:
+  edge:
+    driver: bridge
   backend:
     driver: bridge
-    ipam:
-      config:
-        - subnet: 172.28.5.0/24
+    internal: true     # без виходу назовні й без публікації портів — інкапсуляція

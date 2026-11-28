@@ -33,6 +33,13 @@ class Settings(BaseSettings):
 
     log_level: str = "INFO"
 
+    # ЛР3: інструменти експериментів з балансуванням.
+    # Ендпоінт /api/v1/lab/* (синтетичне навантаження) — лише для навчального стенду.
+    enable_lab_endpoints: bool = False
+    # Штучна затримка кожного /api-запиту на ЦЬОМУ інстансі: імітація «повільного» вузла.
+    # Це конфігурація (задається при старті), а не стан — інстанс лишається stateless.
+    synthetic_delay_ms: int = Field(default=0, ge=0, le=10_000)
+
 
 @lru_cache
 def get_settings() -> Settings:

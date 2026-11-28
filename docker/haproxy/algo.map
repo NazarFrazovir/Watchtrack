@@ -1,0 +1,3 @@
+# Runtime-перемикання алгоритму балансування (ключ "active" → ім'я backend-у).
+# Порожньо = використовується LB_ALGORITHM. Змінюється командою:
+#   docker compose run --rm tester scripts.lbctl algo <roundrobin|leastconn|weighted|source>

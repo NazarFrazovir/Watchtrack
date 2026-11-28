@@ -14,6 +14,7 @@ from typing import Any
 LB_URL = os.getenv("LB_URL", "http://localhost:8000")
 API1_URL = os.getenv("API1_URL", "http://localhost:8001")
 API2_URL = os.getenv("API2_URL", "http://localhost:8002")
+API3_URL = os.getenv("API3_URL", "http://localhost:8003")
 
 # Кольори вимикаються змінною NO_COLOR (для старих консолей Windows без підтримки ANSI).
 if os.getenv("NO_COLOR"):

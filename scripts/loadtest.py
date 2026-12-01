@@ -13,6 +13,9 @@
 
     # інший сценарій навантаження
     docker compose run --rm tester scripts.loadtest --path "/api/v1/titles/1" -n 3000
+
+    # ЛР4: той самий сценарій в обхід кешу (порівняння «з кешем / без кешу»)
+    docker compose run --rm tester scripts.loadtest --path "/api/v1/titles/1" -H "X-Cache-Bypass: 1"
 """
 
 import argparse
@@ -36,6 +39,7 @@ class Sample:
     latency_ms: float
     status: int  # 0 — мережева помилка
     instance: str
+    cache: str = "—"  # ЛР4: значення заголовка X-Cache (HIT / MISS / BYPASS)
 
 
 @dataclass
@@ -54,6 +58,7 @@ class Result:
         for s in self.ok:
             per_instance[s.instance].append(s.latency_ms)
         total_ok = len(self.ok) or 1
+        cache = Counter(s.cache for s in self.ok if s.cache != "—")
         return {
             "requests": len(self.samples),
             "ok": len(self.ok),
@@ -75,6 +80,7 @@ class Result:
                 }
                 for name, v in sorted(per_instance.items())
             },
+            "cache": dict(sorted(cache.items())),
         }
 
 
@@ -90,17 +96,20 @@ def percentile(sorted_values: list[float], pct: float) -> float:
 
 
 class Connection:
-    def __init__(self, host: str, port: int) -> None:
+    def __init__(self, host: str, port: int, extra_headers: str = "") -> None:
         self.host, self.port = host, port
+        self.extra_headers = extra_headers
         self.reader: asyncio.StreamReader | None = None
         self.writer: asyncio.StreamWriter | None = None
 
-    async def request(self, path: str, timeout: float) -> tuple[int, str]:
+    async def request(self, path: str, timeout: float) -> tuple[int, str, str]:
         if self.writer is None:
             self.reader, self.writer = await asyncio.wait_for(
                 asyncio.open_connection(self.host, self.port), timeout
             )
-        req = f"GET {path} HTTP/1.1\r\nHost: {self.host}\r\nConnection: keep-alive\r\n\r\n"
+        req = (
+            f"GET {path} HTTP/1.1\r\nHost: {self.host}\r\nConnection: keep-alive\r\n{self.extra_headers}\r\n"
+        )
         self.writer.write(req.encode())
         head = await asyncio.wait_for(self.reader.readuntil(b"\r\n\r\n"), timeout)
         lines = head.decode("latin-1").split("\r\n")
@@ -115,7 +124,7 @@ class Connection:
             await asyncio.wait_for(self.reader.readexactly(length), timeout)
         if headers.get("connection", "").lower() == "close":
             self.close()
-        return status, headers.get("x-instance-id", "—")
+        return status, headers.get("x-instance-id", "—"), headers.get("x-cache", "—")
 
     def close(self) -> None:
         if self.writer is not None:
@@ -132,6 +141,7 @@ async def _run_async(
     timeout: float,
     t0: float,
     live_queue,
+    extra_headers: str = "",
 ) -> list[Sample]:
     parts = urlsplit(url)
     host, port = parts.hostname, parts.port or 80
@@ -150,15 +160,15 @@ async def _run_async(
         return paths[issued % len(paths)]
 
     async def worker() -> None:
-        conn = Connection(host, port)
+        conn = Connection(host, port, extra_headers)
         while (path := next_path()) is not None:
             start = time.perf_counter()
             try:
-                status, instance = await conn.request(path, timeout)
+                status, instance, cache = await conn.request(path, timeout)
             except (TimeoutError, OSError, asyncio.IncompleteReadError, ValueError, IndexError):
                 conn.close()
-                status, instance = 0, "—"
-            sample = Sample(start - t0, (time.perf_counter() - start) * 1000, status, instance)
+                status, instance, cache = 0, "—", "—"
+            sample = Sample(start - t0, (time.perf_counter() - start) * 1000, status, instance, cache)
             samples.append(sample)
             if live_queue is not None:
                 live_queue.put((sample.started, sample.status, sample.instance))
@@ -181,6 +191,7 @@ def run(
     procs: int = 1,
     timeout: float = 10.0,
     live: bool = False,
+    headers: list[str] | tuple[str, ...] = (),
 ) -> Result:
     """Запускає тест у `procs` процесах (обхід GIL при великому RPS)."""
     paths = [p if p.startswith("/") else "/" + p for p in paths]
@@ -191,8 +202,10 @@ def run(
     manager = mp.Manager() if live else None
     queue = manager.Queue() if manager else None
     t0 = time.perf_counter()
+    extra = "".join(f"{h.strip()}\r\n" for h in headers if ":" in h)
     jobs = [
-        (url, paths, per_proc_req[i], duration, per_proc_conc[i], timeout, t0, queue) for i in range(procs)
+        (url, paths, per_proc_req[i], duration, per_proc_conc[i], timeout, t0, queue, extra)
+        for i in range(procs)
     ]
 
     if procs == 1 and not live:
@@ -246,6 +259,9 @@ def print_summary(s: dict, title: str = "") -> None:
         f"Затримка, мс: p50={s['p50']}  p90={s['p90']}  p95={s['p95']}  p99={s['p99']}  "
         f"max={s['max']}  mean={s['mean']}"
     )
+    if s.get("cache"):
+        total = sum(s["cache"].values()) or 1
+        print("X-Cache: " + "  ".join(f"{k}={v} ({v / total * 100:.1f}%)" for k, v in s["cache"].items()))
     print("Розподіл по інстансах:")
     for name, d in s["instances"].items():
         bar = "█" * int(d["share"] / 2)
@@ -262,13 +278,14 @@ def main() -> int:
     p.add_argument("-p", "--procs", type=int, default=2, help="процесів-генераторів")
     p.add_argument("--live", action="store_true", help="друкувати статистику щосекунди")
     p.add_argument("--json", action="store_true", help="вивести результат як JSON")
+    p.add_argument("-H", "--header", action="append", default=[], help='заголовок, напр. "X-Cache-Bypass: 1"')
     a = p.parse_args()
 
     paths = a.path or ["/api/v1/lab/work?cpu_ms=5"]
     target = f"{a.duration:.0f} с" if a.duration else f"{a.requests} запитів"
     if not a.json:
         print(f"Ціль: {a.url}  шляхи: {paths}  {target}, {a.concurrency} з'єднань, {a.procs} процес(и)")
-    result = run(a.url, paths, a.requests, a.duration, a.concurrency, a.procs, live=a.live)
+    result = run(a.url, paths, a.requests, a.duration, a.concurrency, a.procs, live=a.live, headers=a.header)
     s = result.summary()
     if a.json:
         print(json.dumps(s, ensure_ascii=False, indent=2))

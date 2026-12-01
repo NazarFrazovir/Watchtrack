@@ -132,19 +132,25 @@ def exp_asymmetric(slow_ms: int) -> None:
 
 def exp_scale() -> None:
     header("Експеримент 3. Scale-out: 1 → 2 → 3 вузли (Least Connections, 12 с на прогін)")
+    # ЛР4: /titles/{id} тепер кешується. Щоб експеримент і далі вимірював масштабування
+    # роботи з БД (як у ЛР3), запити йдуть в обхід кешу (X-Cache-Bypass, лише на навчальному стенді).
     workloads = {
-        "CPU-bound (lab/work?cpu_ms=10)": (["/api/v1/lab/work?cpu_ms=10"], 32),
-        "Каталог з БД (GET /titles/{1..10})": ([f"/api/v1/titles/{i}" for i in range(1, 11)], 48),
+        "CPU-bound (lab/work?cpu_ms=10)": (["/api/v1/lab/work?cpu_ms=10"], 32, ()),
+        "Каталог з БД (GET /titles/{1..10})": (
+            [f"/api/v1/titles/{i}" for i in range(1, 11)],
+            48,
+            ("X-Cache-Bypass: 1",),
+        ),
     }
     lbctl.set_algorithm("leastconn")
     table = []
-    for wname, (paths, conc) in workloads.items():
+    for wname, (paths, conc, headers) in workloads.items():
         base = None
         for n in (1, 2, 3):
             for i, server in enumerate(POOL):
                 lbctl.set_server_state(server, "ready" if i < n else "maint")
             time.sleep(1.5)
-            s = loadtest.run(paths=paths, duration=12, concurrency=conc, procs=3).summary()
+            s = loadtest.run(paths=paths, duration=12, concurrency=conc, procs=3, headers=headers).summary()
             base = base or s["rps"] or 1
             conns = db_connections()
             table.append((wname, n, s, s["rps"] / base, conns))

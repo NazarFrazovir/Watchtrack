@@ -1,4 +1,8 @@
-"""Каталог: фільми, серіали, сезони, серії."""
+"""Каталог: фільми, серіали, сезони, серії.
+
+ЛР4: читання сторінки тайтлу, сезону й каталогу йде через розподілений кеш (Cache-Aside),
+а кожна операція запису ПІСЛЯ COMMIT інвалідує саме ті ключі, які вона робить застарілими.
+"""
 
 from types import MappingProxyType
 from typing import Final, Literal
@@ -7,15 +11,27 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.cache import (
+    CATALOG_VERSION_KEY,
+    TRENDING_VERSION_KEY,
+    Cached,
+    cache,
+    catalog_list_key,
+    season_key,
+    title_key,
+)
+from app.config import get_settings
 from app.errors import BusinessRuleError, ConflictError, NotFoundError
 from app.models import Episode, Season, Title, TitleType, UserTitle, WatchStatus
 from app.schemas import (
     EpisodeIn,
     SeasonIn,
+    SeasonOut,
     SeasonSummary,
     TitleCreate,
     TitleDetails,
     TitleOut,
+    TitlePage,
     TitleUpdate,
 )
 
@@ -59,6 +75,8 @@ async def create_title(session: AsyncSession, data: TitleCreate) -> TitleDetails
     )
     session.add(title)
     await session.commit()
+    # Новий тайтл з'являється у списках каталогу → нова версія простору ключів списків.
+    await cache.invalidate(bump=(CATALOG_VERSION_KEY,), reason=f"title {title.id} created")
     return await get_title_details(session, title.id)
 
 
@@ -90,6 +108,73 @@ async def list_titles(
     total = await session.scalar(select(func.count()).select_from(stmt.subquery()))
     items = await session.scalars(stmt.order_by(*_SORTS[sort]).limit(limit).offset(offset))
     return list(items), total or 0
+
+
+async def list_titles_cached(
+    session: AsyncSession,
+    *,
+    title_type: TitleType | None,
+    genre: str | None,
+    year: int | None,
+    query: str | None,
+    sort: TitleSort,
+    limit: int,
+    offset: int,
+    bypass: bool = False,
+) -> Cached[TitlePage]:
+    """Сторінка каталогу через кеш. Ключ = версія списків + хеш УСІХ параметрів запиту.
+
+    Параметри нормалізуються (регістр, пробіли), щоб «Drama» і «drama » давали один ключ —
+    результат БД для них однаковий (ILIKE і жанри в нижньому регістрі).
+    """
+    params = {
+        "type": title_type.value if title_type else None,
+        "genre": genre.strip().lower() if genre else None,
+        "year": year,
+        "q": " ".join(query.lower().split()) if query else None,
+        "sort": sort,
+        "limit": limit,
+        "offset": offset,
+    }
+
+    async def load() -> TitlePage:
+        items, total = await list_titles(
+            session,
+            title_type=title_type,
+            genre=params["genre"],
+            year=year,
+            query=params["q"],
+            sort=sort,
+            limit=limit,
+            offset=offset,
+        )
+        return TitlePage(
+            items=[TitleOut.model_validate(t) for t in items], total=total, limit=limit, offset=offset
+        )
+
+    version = await cache.namespace_version(CATALOG_VERSION_KEY)
+    return await cache.get_or_load(
+        catalog_list_key(version or "-", params),
+        TitlePage,
+        load,
+        get_settings().cache_ttl_catalog_seconds,
+        entity="catalog",
+        bypass=bypass or version is None,
+    )
+
+
+async def get_title_details_cached(
+    session: AsyncSession, title_id: int, *, bypass: bool = False
+) -> Cached[TitleDetails]:
+    """Сторінка тайтлу через кеш (BN-3). 404 не кешується: NotFoundError проходить наскрізь."""
+    return await cache.get_or_load(
+        title_key(title_id),
+        TitleDetails,
+        lambda: get_title_details(session, title_id),
+        get_settings().cache_ttl_title_seconds,
+        entity="title",
+        bypass=bypass,
+    )
 
 
 async def get_title_details(session: AsyncSession, title_id: int) -> TitleDetails:
@@ -131,13 +216,26 @@ async def update_title(session: AsyncSession, title_id: int, data: TitleUpdate) 
     for field, value in data.model_dump(exclude_unset=True).items():
         setattr(title, field, value)
     await session.commit()
+    # Змінилися поля тайтлу: його сторінка, рядок у списках каталогу і картка в трендах.
+    await cache.invalidate(
+        title_key(title_id),
+        bump=(CATALOG_VERSION_KEY, TRENDING_VERSION_KEY),
+        reason=f"title {title_id} updated",
+    )
     return await get_title_details(session, title_id)
 
 
 async def delete_title(session: AsyncSession, title_id: int) -> None:
     title = await get_title_or_404(session, title_id)
+    season_numbers = list(await session.scalars(select(Season.number).where(Season.title_id == title_id)))
     await session.delete(title)
     await session.commit()
+    await cache.invalidate(
+        title_key(title_id),
+        *(season_key(title_id, n) for n in season_numbers),
+        bump=(CATALOG_VERSION_KEY, TRENDING_VERSION_KEY),
+        reason=f"title {title_id} deleted",
+    )
 
 
 async def _get_season(session: AsyncSession, title_id: int, number: int) -> Season | None:
@@ -156,6 +254,22 @@ async def get_season(session: AsyncSession, title_id: int, number: int) -> Seaso
     return season
 
 
+async def get_season_cached(
+    session: AsyncSession, title_id: int, number: int, *, bypass: bool = False
+) -> Cached[SeasonOut]:
+    async def load() -> SeasonOut:
+        return SeasonOut.model_validate(await get_season(session, title_id, number))
+
+    return await cache.get_or_load(
+        season_key(title_id, number),
+        SeasonOut,
+        load,
+        get_settings().cache_ttl_season_seconds,
+        entity="season",
+        bypass=bypass,
+    )
+
+
 async def add_season(session: AsyncSession, title_id: int, data: SeasonIn) -> Season:
     title = await get_title_or_404(session, title_id)
     if title.type is not TitleType.SERIES:
@@ -167,6 +281,11 @@ async def add_season(session: AsyncSession, title_id: int, data: SeasonIn) -> Se
     season.title_id = title_id
     session.add(season)
     await session.commit()
+    # Сторінка тайтлу містить список сезонів. Сам сезон раніше не існував (404 не кешуємо),
+    # але ключ видаляємо теж — на випадок, якщо сезон з цим номером колись видаляли.
+    await cache.invalidate(
+        title_key(title_id), season_key(title_id, data.number), reason=f"season added to {title_id}"
+    )
     return await get_season(session, title_id, data.number)
 
 
@@ -179,4 +298,8 @@ async def add_episode(session: AsyncSession, title_id: int, season_number: int, 
     episode = Episode(season_id=season.id, **data.model_dump())
     session.add(episode)
     await session.commit()
+    # Нова серія: змінився список серій сезону і episodes_count на сторінці тайтлу.
+    await cache.invalidate(
+        title_key(title_id), season_key(title_id, season_number), reason=f"episode added to {title_id}"
+    )
     return episode

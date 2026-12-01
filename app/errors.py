@@ -57,6 +57,26 @@ class TooManyRequestsError(AppError):
         super().__init__(message, headers={"Retry-After": str(max(retry_after, 1))})
 
 
+class ReadOnlyModeError(AppError):
+    """ЛР6: primary недоступний — записи заблоковано, читання з репліки працює."""
+
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    code = "read_only_mode"
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, headers={"Retry-After": "5"})
+
+
+class DatabaseUnavailableError(AppError):
+    """ЛР6: жоден вузол БД, придатний для цього запиту, не відповідає."""
+
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    code = "database_unavailable"
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, headers={"Retry-After": "2"})
+
+
 def _error(
     status_code: int,
     code: str,

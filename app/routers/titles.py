@@ -2,8 +2,9 @@ from typing import Annotated
 
 from fastapi import APIRouter, Path, Query, Response, status
 
+from app.db_routing import CachedEventualSession, CatalogSession, WriteSession
 from app.models import TitleType
-from app.routers.common import ERR_404, ERR_409, ERR_422, Limit, Offset, RedisDep, SessionDep
+from app.routers.common import ERR_404, ERR_409, ERR_422, CacheBypass, Limit, Offset
 from app.schemas import (
     EpisodeIn,
     EpisodeOut,
@@ -11,7 +12,6 @@ from app.schemas import (
     SeasonOut,
     TitleCreate,
     TitleDetails,
-    TitleOut,
     TitlePage,
     TitleUpdate,
     TrendingOut,
@@ -32,13 +32,19 @@ SeasonNumber = Annotated[int, Path(ge=0, le=100)]
     responses=ERR_422,
     summary="Додати фільм або серіал (разом із сезонами та серіями)",
 )
-async def create_title(data: TitleCreate, session: SessionDep) -> TitleDetails:
+async def create_title(data: TitleCreate, session: WriteSession) -> TitleDetails:
     return await titles_service.create_title(session, data)
 
 
-@router.get("/titles", response_model=TitlePage, summary="Каталог з фільтрами, пошуком і пагінацією")
+@router.get(
+    "/titles",
+    response_model=TitlePage,
+    summary="Каталог з фільтрами, пошуком і пагінацією (кеш: ключ = хеш параметрів, X-Cache)",
+)
 async def list_titles(
-    session: SessionDep,
+    session: CatalogSession,
+    response: Response,
+    bypass: CacheBypass,
     limit: Limit = 20,
     offset: Offset = 0,
     type: Annotated[TitleType | None, Query(description="movie або series")] = None,  # noqa: A002
@@ -47,22 +53,31 @@ async def list_titles(
     q: Annotated[str | None, Query(min_length=2, max_length=100, description="Пошук за назвою")] = None,
     sort: TitleSort = "name",
 ) -> TitlePage:
-    items, total = await titles_service.list_titles(
-        session, title_type=type, genre=genre, year=year, query=q, sort=sort, limit=limit, offset=offset
+    cached = await titles_service.list_titles_cached(
+        session,
+        title_type=type,
+        genre=genre,
+        year=year,
+        query=q,
+        sort=sort,
+        limit=limit,
+        offset=offset,
+        bypass=bypass,
     )
-    return TitlePage(
-        items=[TitleOut.model_validate(t) for t in items], total=total, limit=limit, offset=offset
-    )
+    return cached.apply_headers(response)
 
 
 @router.get(
     "/titles/{title_id}",
     response_model=TitleDetails,
     responses=ERR_404,
-    summary="Сторінка тайтлу: опис, сезони, рейтинг, кількість глядачів",
+    summary="Сторінка тайтлу: опис, сезони, рейтинг, кількість глядачів (кеш Cache-Aside, X-Cache)",
 )
-async def get_title(title_id: int, session: SessionDep) -> TitleDetails:
-    return await titles_service.get_title_details(session, title_id)
+async def get_title(
+    title_id: int, session: CatalogSession, response: Response, bypass: CacheBypass
+) -> TitleDetails:
+    cached = await titles_service.get_title_details_cached(session, title_id, bypass=bypass)
+    return cached.apply_headers(response)
 
 
 @router.patch(
@@ -71,7 +86,7 @@ async def get_title(title_id: int, session: SessionDep) -> TitleDetails:
     responses={**ERR_404, **ERR_422},
     summary="Часткове оновлення тайтлу",
 )
-async def update_title(title_id: int, data: TitleUpdate, session: SessionDep) -> TitleDetails:
+async def update_title(title_id: int, data: TitleUpdate, session: WriteSession) -> TitleDetails:
     return await titles_service.update_title(session, title_id, data)
 
 
@@ -81,7 +96,7 @@ async def update_title(title_id: int, data: TitleUpdate, session: SessionDep) ->
     responses=ERR_404,
     summary="Видалити тайтл (каскадно з сезонами, серіями та відмітками)",
 )
-async def delete_title(title_id: int, session: SessionDep) -> Response:
+async def delete_title(title_id: int, session: WriteSession) -> Response:
     await titles_service.delete_title(session, title_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -93,7 +108,7 @@ async def delete_title(title_id: int, session: SessionDep) -> Response:
     responses={**ERR_404, **ERR_409, **ERR_422},
     summary="Додати новий сезон серіалу",
 )
-async def add_season(title_id: int, data: SeasonIn, session: SessionDep) -> SeasonOut:
+async def add_season(title_id: int, data: SeasonIn, session: WriteSession) -> SeasonOut:
     return await titles_service.add_season(session, title_id, data)
 
 
@@ -101,10 +116,13 @@ async def add_season(title_id: int, data: SeasonIn, session: SessionDep) -> Seas
     "/titles/{title_id}/seasons/{number}",
     response_model=SeasonOut,
     responses=ERR_404,
-    summary="Сезон зі списком серій",
+    summary="Сезон зі списком серій (кеш, X-Cache)",
 )
-async def get_season(title_id: int, number: SeasonNumber, session: SessionDep) -> SeasonOut:
-    return await titles_service.get_season(session, title_id, number)
+async def get_season(
+    title_id: int, number: SeasonNumber, session: CatalogSession, response: Response, bypass: CacheBypass
+) -> SeasonOut:
+    cached = await titles_service.get_season_cached(session, title_id, number, bypass=bypass)
+    return cached.apply_headers(response)
 
 
 @router.post(
@@ -115,7 +133,7 @@ async def get_season(title_id: int, number: SeasonNumber, session: SessionDep) -
     summary="Вийшла нова серія",
 )
 async def add_episode(
-    title_id: int, number: SeasonNumber, data: EpisodeIn, session: SessionDep
+    title_id: int, number: SeasonNumber, data: EpisodeIn, session: WriteSession
 ) -> EpisodeOut:
     return await titles_service.add_episode(session, title_id, number, data)
 
@@ -126,13 +144,12 @@ async def add_episode(
     summary="Популярне за останні N днів (спільний кеш у Redis, заголовок X-Cache)",
 )
 async def trending(
-    session: SessionDep,
-    redis: RedisDep,
+    session: CachedEventualSession,
     response: Response,
+    bypass: CacheBypass,
     days: Annotated[int, Query(ge=1, le=30)] = 7,
     limit: Annotated[int, Query(ge=1, le=50)] = 10,
     type: Annotated[TitleType | None, Query()] = None,  # noqa: A002
 ) -> TrendingOut:
-    result, cache_status = await stats_service.get_trending(session, redis, days, limit, type)
-    response.headers["X-Cache"] = cache_status
-    return result
+    cached = await stats_service.get_trending(session, days, limit, type, bypass=bypass)
+    return cached.apply_headers(response)

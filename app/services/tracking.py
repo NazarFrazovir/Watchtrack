@@ -5,6 +5,11 @@
   * перша переглянута серія         -> watching (тайтл додається у список);
   * переглянуто всі серії серіалу    -> completed;
   * зняли відмітку з серії completed -> watching.
+
+ЛР4: сторінка тайтлу (кешована) показує середню оцінку і кількість глядачів, тобто залежить
+від user_titles. Тому ключ тайтлу інвалідується, коли змінюється оцінка або статус у списку.
+Відмітка серії, яка НЕ змінила статус (переважна більшість у «ніч прем'єри»), кеш не чіпає:
+сторінка тайтлу від episode_watches не залежить.
 """
 
 from sqlalchemy import delete, exists, func, literal, select
@@ -12,6 +17,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.cache import cache, title_key
 from app.errors import BusinessRuleError, NotFoundError
 from app.models import Episode, EpisodeWatch, Season, UserTitle, WatchStatus
 from app.schemas import NextEpisode, Progress, TitleOut, UserTitleOut, UserTitleUpsert, WatchResult
@@ -41,6 +47,7 @@ async def upsert_user_title(
         user_title.rating = data.rating
 
     await session.commit()
+    await cache.invalidate(title_key(title_id), reason=f"user {user_id} set status/rating")
     result = UserTitleOut(
         title=TitleOut.model_validate(title),
         status=user_title.status,
@@ -83,6 +90,7 @@ async def remove_user_title(session: AsyncSession, user_id: int, title_id: int) 
     )
     await session.delete(user_title)
     await session.commit()
+    await cache.invalidate(title_key(title_id), reason=f"user {user_id} removed title from list")
 
 
 # ---------- Відмітки серій ----------
@@ -102,8 +110,10 @@ async def mark_episode(session: AsyncSession, user_id: int, episode_id: int) -> 
     )
     marked = len(inserted.all())
 
-    progress = await _sync_status(session, user_id, title_id)
+    progress, status_changed = await _sync_status(session, user_id, title_id)
     await session.commit()
+    if status_changed:
+        await cache.invalidate(title_key(title_id), reason=f"user {user_id} status → {progress.status}")
     return WatchResult(episodes_marked=marked, progress=progress)
 
 
@@ -126,8 +136,12 @@ async def mark_season(session: AsyncSession, user_id: int, season_id: int) -> Wa
     )
     marked = len(inserted.all())
 
-    progress = await _sync_status(session, user_id, season.title_id)
+    progress, status_changed = await _sync_status(session, user_id, season.title_id)
     await session.commit()
+    if status_changed:
+        await cache.invalidate(
+            title_key(season.title_id), reason=f"user {user_id} status → {progress.status}"
+        )
     return WatchResult(episodes_marked=marked, progress=progress)
 
 
@@ -144,8 +158,10 @@ async def unmark_episode(session: AsyncSession, user_id: int, episode_id: int) -
     if not deleted.all():
         raise NotFoundError(f"Episode {episode_id} is not marked as watched")
 
-    progress = await _sync_status(session, user_id, title_id)
+    progress, status_changed = await _sync_status(session, user_id, title_id)
     await session.commit()
+    if status_changed:
+        await cache.invalidate(title_key(title_id), reason=f"user {user_id} status → {progress.status}")
     return progress
 
 
@@ -201,10 +217,12 @@ def _desired_status(current: WatchStatus | None, watched: int, total: int) -> Wa
     return current
 
 
-async def _sync_status(session: AsyncSession, user_id: int, title_id: int) -> Progress:
+async def _sync_status(session: AsyncSession, user_id: int, title_id: int) -> tuple[Progress, bool]:
+    """Повертає (прогрес, чи_змінився_статус_у_списку) — друге потрібне для інвалідації кешу."""
     watched, total = await _episode_counts(session, user_id, title_id)
     user_title = await session.get(UserTitle, (user_id, title_id))
-    desired = _desired_status(user_title.status if user_title else None, watched, total)
+    before = user_title.status if user_title else None
+    desired = _desired_status(before, watched, total)
 
     if user_title is None and desired is not None:
         # ON CONFLICT захищає від гонки двох паралельних відміток одного користувача.
@@ -219,7 +237,9 @@ async def _sync_status(session: AsyncSession, user_id: int, title_id: int) -> Pr
         user_title.status = desired
 
     await session.flush()
-    return await _build_progress(session, user_id, title_id, user_title, watched, total)
+    after = user_title.status if user_title else None
+    progress = await _build_progress(session, user_id, title_id, user_title, watched, total)
+    return progress, after is not before
 
 
 async def _build_progress(

@@ -1,8 +1,9 @@
 from fastapi import APIRouter, Response, status
 
 from app.config import get_settings
+from app.db_routing import StrongSession
 from app.errors import NotFoundError
-from app.routers.common import ERR_401, Auth, RedisDep, SessionDep
+from app.routers.common import ERR_401, Auth, RedisDep
 from app.schemas import ErrorResponse, LoginRequest, LoginResponse, MeResponse, UserOut
 from app.services import auth as auth_service
 from app.services import sessions
@@ -17,7 +18,7 @@ router = APIRouter(prefix="/auth", tags=["auth (sessions in Redis)"])
     responses={**ERR_401, 429: {"model": ErrorResponse, "description": "Забагато невдалих спроб"}},
     summary="Вхід: створює сесію в Redis і повертає bearer-токен",
 )
-async def login(data: LoginRequest, db: SessionDep, redis: RedisDep) -> LoginResponse:
+async def login(data: LoginRequest, db: StrongSession, redis: RedisDep) -> LoginResponse:
     user, token = await auth_service.login(db, redis, data.username, data.password)
     settings = get_settings()
     return LoginResponse(
@@ -45,7 +46,7 @@ async def logout(auth: Auth, redis: RedisDep) -> Response:
     responses=ERR_401,
     summary="Поточний користувач і дані сесії (показує, який інстанс видав сесію і який обробив запит)",
 )
-async def me(auth: Auth, db: SessionDep, redis: RedisDep) -> MeResponse:
+async def me(auth: Auth, db: StrongSession, redis: RedisDep) -> MeResponse:
     try:
         user = await get_user_or_404(db, auth.user_id)
     except NotFoundError:

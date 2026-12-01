@@ -1,25 +1,17 @@
 """Аналітика: статистика користувача та тренди. Це найважчі запити системи."""
 
-import logging
 from datetime import UTC, datetime, timedelta
-from typing import Literal
 
-from redis.asyncio import Redis
-from redis.exceptions import RedisError
 from sqlalchemy import desc, distinct, func, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.cache import TRENDING_VERSION_KEY, Cached, cache, trending_key
 from app.config import get_settings
 from app.models import Episode, EpisodeWatch, Season, Title, TitleType, UserTitle, WatchStatus
 from app.schemas import TitleOut, TrendingItem, TrendingOut, UserStats
 from app.services.users import get_user_or_404
 
 ACTIVE_STATUSES = (WatchStatus.WATCHING, WatchStatus.COMPLETED)
-TRENDING_CACHE_PREFIX = "cache:trending:v1:"
-
-CacheStatus = Literal["HIT", "MISS", "BYPASS"]
-
-logger = logging.getLogger("watchtrack.stats")
 
 
 async def get_user_stats(session: AsyncSession, user_id: int) -> UserStats:
@@ -75,30 +67,25 @@ async def get_user_stats(session: AsyncSession, user_id: int) -> UserStats:
 
 
 async def get_trending(
-    session: AsyncSession, redis: Redis, days: int, limit: int, title_type: TitleType | None
-) -> tuple[TrendingOut, CacheStatus]:
-    """Тренди через спільний кеш у Redis (cache-aside, TTL).
+    session: AsyncSession, days: int, limit: int, title_type: TitleType | None, *, bypass: bool = False
+) -> Cached[TrendingOut]:
+    """Тренди через спільний кеш (Cache-Aside, ЛР2 → ЛР4: перенесено в окремий Redis-кеш).
 
     Кеш один на всі інстанси: результат, порахований api-1, одразу віддає і api-2.
-    Локальний кеш у пам'яті процесу дав би N різних версій трендів і N× навантаження на БД.
-    Якщо Redis недоступний — рахуємо напряму з БД (деградація без відмови).
+    Свіжість — eventual (TTL 60 с): нові відмітки потрапляють у тренди після закінчення TTL
+    (Expiration). Явна інвалідація (зміна версії) — лише коли тайтл перейменовано чи видалено.
     """
-    key = f"{TRENDING_CACHE_PREFIX}{days}:{limit}:{title_type.value if title_type else 'all'}"
-    try:
-        cached = await redis.get(key)
-    except RedisError as exc:
-        logger.warning("Trending cache unavailable, falling back to DB: %s", exc)
-        return await _compute_trending(session, days, limit, title_type), "BYPASS"
-
-    if cached is not None:
-        return TrendingOut.model_validate_json(cached), "HIT"
-
-    result = await _compute_trending(session, days, limit, title_type)
-    try:
-        await redis.set(key, result.model_dump_json(), ex=get_settings().trending_cache_ttl_seconds)
-    except RedisError as exc:
-        logger.warning("Failed to store trending in cache: %s", exc)
-    return result, "MISS"
+    settings = get_settings()
+    version = await cache.namespace_version(TRENDING_VERSION_KEY)
+    key = trending_key(version or "-", days, limit, title_type.value if title_type else "all")
+    return await cache.get_or_load(
+        key,
+        TrendingOut,
+        lambda: _compute_trending(session, days, limit, title_type),
+        settings.trending_cache_ttl_seconds,
+        entity="trending",
+        bypass=bypass or version is None,
+    )
 
 
 async def _compute_trending(

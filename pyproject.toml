@@ -15,6 +15,7 @@ ignore = ["RUF001", "RUF002", "RUF003"]  # кирилиця в коментар�
 
 [tool.ruff.lint.per-file-ignores]
 "scripts/*" = ["E501"]  # демо-скрипти друкують довгі пояснення українською
+"load-tests/*" = ["E501"]  # генератор звіту: рядки Markdown-таблиць і SVG-розмітки
 
 [tool.ruff.lint.isort]
 known-first-party = ["app", "scripts"]

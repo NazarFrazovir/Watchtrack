@@ -28,18 +28,37 @@ class Base(DeclarativeBase):
 
 _settings = get_settings()
 
+# Primary: приймає всі записи (INSERT/UPDATE/DELETE, DDL) і строго консистентні читання.
 engine = create_async_engine(
     _settings.database_url,
     pool_size=_settings.db_pool_size,
     max_overflow=_settings.db_max_overflow,
     pool_pre_ping=True,
     echo=_settings.db_echo,
+    connect_args={"timeout": _settings.db_connect_timeout_seconds},
 )
 
 SessionFactory = async_sessionmaker(engine, expire_on_commit=False)
 
+# ЛР6: Read Replica (hot standby, read-only). Окремий пул з'єднань: читання з eventual
+# consistency йдуть сюди й розвантажують primary. None → топологія «Single Primary».
+replica_engine = (
+    create_async_engine(
+        _settings.replica_url,
+        pool_size=_settings.db_pool_size,
+        max_overflow=_settings.db_max_overflow,
+        pool_pre_ping=True,
+        echo=_settings.db_echo,
+        connect_args={"timeout": _settings.db_connect_timeout_seconds},
+    )
+    if _settings.replica_url and _settings.read_from_replica
+    else None
+)
+
+ReplicaSessionFactory = async_sessionmaker(replica_engine, expire_on_commit=False) if replica_engine else None
+
 
 async def get_session() -> AsyncIterator[AsyncSession]:
-    """FastAPI-залежність: одна сесія (і одне з'єднання з пулу) на HTTP-запит."""
+    """Сесія на primary без маршрутизації (скрипти, сід). Роутери використовують app.db_routing."""
     async with SessionFactory() as session:
         yield session

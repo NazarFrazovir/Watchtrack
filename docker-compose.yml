@@ -3,18 +3,35 @@ name: watchtrack
 # =====================================================================================
 # Мережі (ЛР3, інкапсуляція):
 #   edge    — «зовнішня»: лише балансувальник публікує порт на хост;
-#   backend — internal: true, ізольована: інстанси API, PostgreSQL, Redis.
+#   backend — internal: true, ізольована: інстанси API, PostgreSQL (primary + replica), Redis (стан), Redis (кеш).
 #             З хоста до них не дістатися — тільки через балансувальник.
 # =====================================================================================
 
+# ЛР5: фіксовані ресурси кожного контейнера (Baseline Environment Specification).
+# Без лімітів результати залежать від того, що ще працює на ПК, і 1 vs N інстансів не порівняти чесно.
+# Значення змінюються в .env (API_CPUS, DB_CPUS …); фактичні ліміти пише у звіт /api/v1/lab/env.
+x-api-limits: &api-limits
+  resources:
+    limits:
+      cpus: "${API_CPUS:-1.0}"
+      memory: ${API_MEMORY:-512m}
+
 x-api-env: &api-env
   DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-watchtrack}:${POSTGRES_PASSWORD:-watchtrack}@db:5432/${POSTGRES_DB:-watchtrack}
+  # ЛР6: читання з eventual consistency — на репліку. READ_FROM_REPLICA=false → «Single Primary».
+  REPLICA_URL: postgresql+asyncpg://${POSTGRES_USER:-watchtrack}:${POSTGRES_PASSWORD:-watchtrack}@db-replica:5432/${POSTGRES_DB:-watchtrack}
+  READ_FROM_REPLICA: ${READ_FROM_REPLICA:-true}
+  READ_YOUR_WRITES_TTL_SECONDS: ${READ_YOUR_WRITES_TTL_SECONDS:-30}
   REDIS_URL: redis://:${REDIS_PASSWORD:-watchtrack}@redis:6379/0
+  CACHE_URL: redis://:${REDIS_PASSWORD:-watchtrack}@cache:6379/0      # ЛР4: окремий Redis-кеш
   DB_POOL_SIZE: ${DB_POOL_SIZE:-10}
   DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
   WEB_CONCURRENCY: ${WEB_CONCURRENCY:-1}
   SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-86400}
   TRENDING_CACHE_TTL_SECONDS: ${TRENDING_CACHE_TTL_SECONDS:-60}
+  CACHE_TTL_TITLE_SECONDS: ${CACHE_TTL_TITLE_SECONDS:-300}
+  CACHE_TTL_SEASON_SECONDS: ${CACHE_TTL_SEASON_SECONDS:-600}
+  CACHE_TTL_CATALOG_SECONDS: ${CACHE_TTL_CATALOG_SECONDS:-120}
   ENABLE_LAB_ENDPOINTS: ${ENABLE_LAB_ENDPOINTS:-true}
   LOG_LEVEL: ${LOG_LEVEL:-INFO}
 
@@ -35,25 +52,105 @@ x-api: &api
     timeout: 5s
     retries: 3
     start_period: 15s
+  deploy: *api-limits
   networks:
     - backend
 
 services:
+  # ЛР6: PRIMARY — приймає всі записи і транслює журнал WAL на репліку (асинхронна потокова реплікація).
   db:
     image: postgres:16-alpine
     container_name: wt-db
     restart: unless-stopped
+    # Явна конфігурація БД (ЛР5: специфікація середовища) + параметри реплікації (ЛР6).
+    command:
+      - postgres
+      - -c
+      - max_connections=${PG_MAX_CONNECTIONS:-100}
+      - -c
+      - shared_buffers=${PG_SHARED_BUFFERS:-128MB}
+      - -c
+      - work_mem=${PG_WORK_MEM:-4MB}
+      # WAL з інформацією, достатньою для відтворення на репліці
+      - -c
+      - wal_level=replica
+      # до 10 одночасних потоків WAL до реплік (і pg_basebackup)
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_replication_slots=10
+      # слот тримає WAL, доки репліка його не отримає; ліміт — щоб «мертва» репліка не заповнила диск
+      - -c
+      - max_slot_wal_keep_size=1GB
+      # '' — асинхронна реплікація (за замовчуванням). 'replica_1' — синхронна (див. README 11.9)
+      - -c
+      - synchronous_standby_names=${PG_SYNCHRONOUS_STANDBY_NAMES:-}
+      - -c
+      - synchronous_commit=${PG_SYNCHRONOUS_COMMIT:-on}
+      # pg_hba з дозволом реплікації для користувача replicator
+      - -c
+      - hba_file=/etc/postgresql/pg_hba.conf
+    deploy:
+      resources:
+        limits:
+          cpus: "${DB_CPUS:-2.0}"
+          memory: ${DB_MEMORY:-1g}
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-watchtrack}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-watchtrack}
       POSTGRES_DB: ${POSTGRES_DB:-watchtrack}
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 3s
       retries: 10
+    networks:
+      - backend
+
+  # ЛР6: REPLICA (hot standby) — read-only копія primary. Перший старт: створює на primary
+  # користувача реплікації і слот, клонує дані через pg_basebackup; далі отримує WAL потоком.
+  db-replica:
+    image: postgres:16-alpine
+    container_name: wt-db-replica
+    restart: unless-stopped
+    entrypoint: ["sh", "/docker/postgres/replica-entrypoint.sh"]
+    command:
+      - -c
+      - max_connections=${PG_MAX_CONNECTIONS:-100}
+      - -c
+      - shared_buffers=${PG_SHARED_BUFFERS:-128MB}
+      - -c
+      - work_mem=${PG_WORK_MEM:-4MB}
+      - -c
+      - max_wal_senders=10
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-watchtrack}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-watchtrack}
+      POSTGRES_DB: ${POSTGRES_DB:-watchtrack}
+      PRIMARY_HOST: db
+      REPLICATION_USER: replicator
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator}
+      REPLICATION_SLOT: replica_1
+    depends_on:
+      db:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "${REPLICA_CPUS:-2.0}"
+          memory: ${REPLICA_MEMORY:-1g}
+    volumes:
+      - pgdata-replica:/var/lib/postgresql/data
+      - ./docker/postgres:/docker/postgres:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 30s
     networks:
       - backend
 
@@ -63,8 +160,47 @@ services:
     restart: unless-stopped
     # AOF: сесії переживають перезапуск Redis. Пароль — захист навіть у внутрішній мережі.
     command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--requirepass", "${REDIS_PASSWORD:-watchtrack}"]
+    deploy:
+      resources:
+        limits:
+          cpus: "${REDIS_CPUS:-0.5}"
+          memory: ${REDIS_MEMORY:-256m}
     volumes:
       - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-watchtrack}", "--no-auth-warning", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - backend
+
+  # ЛР4: розподілений кеш — ОКРЕМИЙ Redis, спільний для всіх реплік API.
+  # На відміну від redis (сесії = стан, AOF, без витіснення) кеш — це копія даних з PostgreSQL:
+  #   * без persistence (--save "" --appendonly no): після перезапуску порожній → не віддасть застаріле;
+  #   * maxmemory + allkeys-lfu: при нестачі пам'яті витісняються найрідше читані ключі;
+  #   * API НЕ залежить від нього в depends_on: без кешу система працює (читає з БД).
+  cache:
+    image: redis:7-alpine
+    container_name: wt-cache
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - ${CACHE_MAXMEMORY:-64mb}
+      - --maxmemory-policy
+      - ${CACHE_EVICTION_POLICY:-allkeys-lfu}
+      - --requirepass
+      - ${REDIS_PASSWORD:-watchtrack}
+    deploy:
+      resources:
+        limits:
+          cpus: "${CACHE_CPUS:-0.5}"
+          memory: ${CACHE_MEMORY:-256m}
     healthcheck:
       test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-watchtrack}", "--no-auth-warning", "ping"]
       interval: 5s
@@ -138,6 +274,11 @@ services:
     restart: unless-stopped
     environment:
       LB_ALGORITHM: ${LB_ALGORITHM:-roundrobin}   # roundrobin | leastconn | weighted | source
+    deploy:
+      resources:
+        limits:
+          cpus: "${LB_CPUS:-1.0}"
+          memory: ${LB_MEMORY:-256m}
     ports:
       - "${API_PORT:-8000}:8080"                  # ЄДИНИЙ порт для клієнтів
       - "127.0.0.1:${LB_STATS_PORT:-8404}:8404"   # сторінка статистики HAProxy (лише localhost)
@@ -152,6 +293,11 @@ services:
   #   docker compose run --rm tester scripts.lbctl status         — ЛР3: стан пулу, алгоритм
   #   docker compose run --rm tester scripts.loadtest             — ЛР3: навантажувальний тест
   #   docker compose run --rm tester scripts.lb_experiments       — ЛР3: усі експерименти + таблиці
+  #   docker compose run --rm tester scripts.cache_demo           — ЛР4: HIT/MISS, Cold vs Hot, інвалідація
+  #   docker compose run --rm tester scripts.bulk_viewers         — ЛР4: 200 тис. глядачів для вимірювань
+  #   docker compose run --rm k6 run scenario-a-read.js           — ЛР5: навантажувальний тест (k6)
+  #   docker compose run --rm report                              — ЛР5: таблиці, графіки, картка Baseline
+  #   docker compose run --rm tester scripts.replication_demo     — ЛР6: реплікація, lag, stale read, RYW, відмови
   tester:
     image: watchtrack-api:latest
     pull_policy: never
@@ -165,13 +311,51 @@ services:
       API3_URL: http://api-3:8000
       HAPROXY_ADMIN: lb:9999
       DATABASE_URL: postgresql://${POSTGRES_USER:-watchtrack}:${POSTGRES_PASSWORD:-watchtrack}@db:5432/${POSTGRES_DB:-watchtrack}
+      REPLICA_DATABASE_URL: postgresql://${POSTGRES_USER:-watchtrack}:${POSTGRES_PASSWORD:-watchtrack}@db-replica:5432/${POSTGRES_DB:-watchtrack}
       PYTHONUNBUFFERED: "1"
     tty: true
     networks:
       - backend
 
+  # ЛР5: генератор навантаження (Load Generator) — окремий контейнер з власним лімітом CPU,
+  # щоб не забирати ресурси в системи, що тестується (SUT). Ходить у балансувальник усередині
+  # мережі backend, оминаючи port-forwarding Docker Desktop (зайвий шар затримки на Windows/Mac).
+  k6:
+    image: grafana/k6:1.8.3
+    profiles: ["tools"]
+    user: "0:0"                     # запис результатів у ./load-tests/results на будь-якій ОС
+    working_dir: /load-tests
+    volumes:
+      - ./load-tests:/load-tests
+    environment:
+      BASE_URL: http://lb:8080
+      LB_STATS_URL: http://lb:8404/;csv
+      K6_NO_USAGE_REPORT: "true"
+      LIMITS: "api=${API_CPUS:-1.0}cpu/${API_MEMORY:-512m} db=${DB_CPUS:-2.0}cpu/${DB_MEMORY:-1g} replica=${REPLICA_CPUS:-2.0}cpu lb=${LB_CPUS:-1.0}cpu k6=${K6_CPUS:-2.0}cpu"
+    deploy:
+      resources:
+        limits:
+          cpus: "${K6_CPUS:-2.0}"
+          memory: ${K6_MEMORY:-1g}
+    networks:
+      - backend
+
+  # ЛР5: звіт з результатів k6 → load-tests/REPORT.md, docs/lr5-*.svg і таблиці в README (розділ 10).
+  report:
+    image: watchtrack-api:latest
+    pull_policy: never
+    profiles: ["tools"]
+    entrypoint: ["python", "load-tests/report.py"]
+    user: "0:0"
+    volumes:
+      - ./load-tests:/app/load-tests
+      - ./docs:/app/docs
+      - ./README.md:/app/README.md
+    network_mode: none
+
 volumes:
   pgdata:
+  pgdata-replica:     # ЛР6: дані репліки (копія primary + відтворений WAL)
   redisdata:
 
 networks:

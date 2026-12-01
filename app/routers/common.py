@@ -1,11 +1,12 @@
 from dataclasses import dataclass
 from typing import Annotated, Final
 
-from fastapi import Depends, Query
+from fastapi import Depends, Header, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.database import get_session
 from app.errors import UnauthorizedError
 from app.redis_client import get_redis
@@ -21,6 +22,22 @@ ERR_404: Final = {404: {"model": ErrorResponse, "description": "Ресурс н�
 ERR_409: Final = {409: {"model": ErrorResponse, "description": "Конфлікт (дублікат)"}}
 ERR_422: Final = {422: {"model": ErrorResponse, "description": "Невалідні дані або порушення бізнес-правила"}}
 ERR_401: Final = {401: {"model": ErrorResponse, "description": "Немає або недійсний токен сесії"}}
+
+
+def cache_bypass(
+    x_cache_bypass: Annotated[
+        bool, Header(description="ЛР4, лише на навчальному стенді: прочитати з БД в обхід кешу")
+    ] = False,
+) -> bool:
+    """`X-Cache-Bypass: 1` — для порівняння «з кешем / без кешу» під навантаженням.
+
+    Діє лише при ENABLE_LAB_ENDPOINTS=true: у продакшні клієнт не повинен мати змоги
+    змусити сервер іти в БД (це був би простий спосіб перевантажити базу).
+    """
+    return x_cache_bypass and get_settings().enable_lab_endpoints
+
+
+CacheBypass = Annotated[bool, Depends(cache_bypass)]
 
 _bearer = HTTPBearer(auto_error=False, description="Токен з POST /api/v1/auth/login")
 

@@ -32,6 +32,8 @@ PROCESS_RESOURCES = {
     "create_async_engine": "пул з'єднань PostgreSQL",
     "async_sessionmaker": "фабрика сесій БД (без даних)",
     "from_url": "пул з'єднань Redis",
+    "CacheClient": "клієнт кешу: пул з'єднань + circuit breaker (шлях запиту, не дані)",
+    "NodeBreaker": "стан вузла БД для маршрутизації (шлях запиту, не дані; ЛР6)",
 }
 # Декларативна конфігурація фреймворків: читається лише при імпорті.
 FRAMEWORK_CONFIG_ATTRS = {"__tablename__", "__table_args__", "__mapper_args__", "model_config", "metadata"}
@@ -46,6 +48,8 @@ class Finding:
 
 
 def _call_name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.IfExp):  # engine = create_async_engine(...) if url else None
+        return _call_name(node.body)
     if isinstance(node, ast.Call):
         func = node.func
         if isinstance(func, ast.Name):

@@ -6,11 +6,14 @@
 |---|---|---|
 | 1 | System Design та базовий прототип | розділи 2–6 |
 | 2 | Stateless-архітектура та винесення стану | розділ 7 |
-| 3 | Горизонтальне масштабування та балансування навантаження | **розділ 8**, оновлені 1, 3, 5 |
+| 3 | Горизонтальне масштабування та балансування навантаження | розділ 8, оновлені 1, 3, 5 |
+| 4 | Розподілене кешування (Distributed Caching) та узгодженість даних | розділ 9, оновлені 1, 3, 5, 6 |
+| 5 | Навантажувальне тестування (Load & Performance Baseline) | розділ 10, оновлені 1, 3 |
+| 6 | Реплікація баз даних та Read/Write Separation | **розділ 11**, оновлені 1, 3 |
 
 WatchTrack — вебсервіс, де користувач веде облік переглянутого: які фільми й серіали дивиться, на якій серії зупинився, що планує. Він ставить оцінки, бачить свою статистику, а на головній показуються тренди.
 
-**Стек:** Python 3.13 · FastAPI · SQLAlchemy 2 (async) + asyncpg · PostgreSQL 16 · Redis 7 · HAProxy 2.8 · Alembic · Docker Compose
+**Стек:** Python 3.13 · FastAPI · SQLAlchemy 2 (async) + asyncpg · PostgreSQL 16 (primary + streaming-репліка) · Redis 7 (сесії + окремий кеш) · HAProxy 2.8 · Alembic · Docker Compose · k6 (навантажувальні тести)
 
 ---
 
@@ -23,8 +26,11 @@ WatchTrack — вебсервіс, де користувач веде облік
 6. [Аналіз вузьких місць](#6-аналіз-вузьких-місць-bottleneck-analysis)
 7. [ЛР2: Stateless-архітектура](#7-лр2-stateless-архітектура)
 8. [ЛР3: Горизонтальне масштабування та балансування](#8-лр3-горизонтальне-масштабування-та-балансування)
-9. [Структура репозиторію](#9-структура-репозиторію)
-10. [Розподіл відповідальності (RACI)](#10-розподіл-відповідальності-raci)
+9. [ЛР4: Розподілене кешування](#9-лр4-розподілене-кешування)
+10. [ЛР5: Навантажувальне тестування та Performance Baseline](#10-лр5-навантажувальне-тестування-та-performance-baseline)
+11. [ЛР6: Реплікація БД та Read/Write Separation](#11-лр6-реплікація-баз-даних-та-readwrite-separation)
+12. [Структура репозиторію](#12-структура-репозиторію)
+13. [Розподіл відповідальності (RACI)](#13-розподіл-відповідальності-raci)
 
 ---
 
@@ -39,13 +45,13 @@ docker compose up --build -d
 ```
 
 Одна команда піднімає все середовище:
-1. **PostgreSQL** і **Redis**, після чого чекає, поки обидва стануть healthy;
+1. **PostgreSQL primary** `wt-db`, **репліку** `wt-db-replica` (ЛР6: при першому старті сама клонує primary і далі отримує потік WAL), **Redis** (сесії) і **Redis-кеш** `wt-cache` (ЛР4), після чого чекає, поки сховища стануть healthy;
 2. одноразову задачу **migrate**: міграції (`alembic upgrade head`) і демо-дані, після чого задача завершується;
 3. **три репліки API** (`api-1`, `api-2`, `api-3`) з одного образу;
 4. балансувальник **HAProxy** — єдину точку входу.
 
 ```bash
-docker compose ps        # migrate: Exited (0); api-1..3, db, redis: healthy; lb: running
+docker compose ps        # migrate: Exited (0); api-1..3, db, db-replica, redis, cache: healthy; lb: running
 ```
 
 Назовні відкритий **лише балансувальник** (ЛР3, інкапсуляція):
@@ -56,7 +62,7 @@ docker compose ps        # migrate: Exited (0); api-1..3, db, redis: healthy; lb
 | Swagger UI | http://localhost:8000/docs |
 | Статистика балансувальника (стан вузлів, розподіл) | http://localhost:8404 (лише з цього комп'ютера) |
 
-Репліки API, PostgreSQL і Redis живуть у внутрішній мережі `backend` (`internal: true`), тому з хоста їх не видно. Для розробки та демонстрацій ЛР2 є режим з прямими портами:
+Репліки API, PostgreSQL і обидва Redis живуть у внутрішній мережі `backend` (`internal: true`), тому з хоста їх не видно. Для розробки та демонстрацій ЛР2 є режим з прямими портами:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.debug.yml up -d
@@ -65,16 +71,18 @@ docker compose -f docker-compose.yml -f docker-compose.debug.yml up -d
 | Режим debug | Адреса |
 |---|---|
 | api-1 / api-2 / api-3 напряму | http://localhost:8001 / 8002 / 8003 |
-| PostgreSQL | `localhost:5433`, user/pass/db: `watchtrack` |
-| Redis | `localhost:6380`, пароль: `watchtrack` |
+| PostgreSQL primary | `localhost:5433`, user/pass/db: `watchtrack` |
+| PostgreSQL replica (ЛР6, read-only) | `localhost:5434`, user/pass/db: `watchtrack` |
+| Redis (сесії) | `localhost:6380`, пароль: `watchtrack` |
+| Redis-кеш (ЛР4) | `localhost:6381`, пароль: `watchtrack` |
 
 **Демо-користувачі:** `alex`, `maria`, `ivan`, пароль `watchtrack`.
 
-Порти, паролі й алгоритм балансування змінюються через `.env` (зразок у `.env.example`).
+Порти, паролі, алгоритм балансування і ліміти CPU/RAM контейнерів (ЛР5) змінюються через `.env` (зразок у `.env.example`). Сума лімітів має вміщатися в ресурси Docker Desktop (Settings → Resources).
 
 ### Оновлення з попередньої ЛР
 
-Між лабораторними змінюється набір сервісів і мереж (ЛР2: Nginx і підмережа зі статичними IP; ЛР3: HAProxy і внутрішня мережа). Тому після `git pull` спершу зупини старий стек. Прапорець `-v` **не** додавай, тоді дані залишаться:
+Між лабораторними змінюється набір сервісів і мереж (ЛР2: Nginx і підмережа зі статичними IP; ЛР3: HAProxy і внутрішня мережа; ЛР4: контейнер кешу `wt-cache`; ЛР6: репліка `wt-db-replica` і нові параметри primary). Тому після `git pull` спершу зупини старий стек. Прапорець `-v` **не** додавай, тоді дані залишаться:
 
 ```bash
 docker compose down --remove-orphans
@@ -90,7 +98,7 @@ docker compose restart db redis       # перезапуск сховищ
 docker compose down && docker compose up -d   # або повне пересоздання контейнерів
 ```
 
-Дані лежать у named volumes `pgdata` (PostgreSQL) і `redisdata` (Redis, режим AOF), тому користувачі, списки й активні сесії зберігаються. Повне очищення виконується лише явно: `docker compose down -v`.
+Дані лежать у named volumes `pgdata` (PostgreSQL) і `redisdata` (Redis, режим AOF), тому користувачі, списки й активні сесії зберігаються. Кеш (`wt-cache`) навмисно без volume: після перезапуску він порожній і заповнюється з БД (ЛР4, розділ 9.2). Повне очищення виконується лише явно: `docker compose down -v`.
 
 ### Якщо щось не працює
 
@@ -102,14 +110,26 @@ docker compose down && docker compose up -d   # або повне пересоз
 | Незрозумілі символи `[32m` у виводі скриптів (стара консоль Windows) | Запусти з вимкненими кольорами: `docker compose run --rm -e NO_COLOR=1 tester` |
 | Після зміни `docker/haproxy/haproxy.cfg` нічого не змінилося | Конфіг вбудований в образ: `docker compose up --build -d lb` |
 | У `scripts.lbctl status` вузол `DOWN` | `docker compose logs api-N`: найчастіше вузол ще стартує (≈5 с) або недоступна БД |
+| Немає заголовка `X-Cache` у відповідях | Старий образ: `docker compose up --build -d` |
+| Постійно `X-Cache: BYPASS` | Кеш не запущений: `docker compose ps cache`, `docker compose up -d cache` |
+| `cache_demo`: 404 на `/lab/cache` | У `.env` вимкнено навчальні ендпоінти: `ENABLE_LAB_ENDPOINTS=true`, потім `docker compose up -d` |
+| k6: `Каталог недоступний` або `connection refused` | Стек не запущений або ще стартує: `docker compose ps`, зачекай, поки `api-*` стануть healthy |
+| k6: `/lab/env → 404` у звіті | `ENABLE_LAB_ENDPOINTS=true` у `.env`, потім `docker compose up -d` |
+| `wt-db-replica` довго `starting` / `unhealthy` | Перший старт клонує всю БД (`pg_basebackup`): `docker compose logs -f db-replica`. Якщо клонування перервалося — `docker compose rm -sf db-replica && docker volume rm watchtrack_pgdata-replica`, потім `docker compose up -d db-replica` |
+| Репліка: `no pg_hba.conf entry for replication connection` | Не змонтувався `docker/postgres/pg_hba.conf` (Windows: рядки CRLF): `git pull`, `git checkout -- docker/postgres`, `docker compose up -d --force-recreate db` |
+| Записи повертають `503 read_only_mode` | Primary недоступний: `docker compose ps db`, `docker compose logs db`; після `docker compose up -d db` записи відновлюються за 1–5 с |
+| `range of CPUs is from 0.01 to N, as there are only N CPUs available` | Docker Desktop має менше CPU, ніж `DB_CPUS`/`K6_CPUS`: зменш значення в `.env` або додай CPU у Settings → Resources |
 
 ### Корисні команди
 
 ```bash
 docker compose logs -f lb                       # HAProxy: кожен запит з backend/вузлом і часом
 docker compose logs -f api-1 api-2              # логи інстансів
-docker compose exec db psql -U watchtrack       # консоль БД
-docker compose exec redis redis-cli -a watchtrack --no-auth-warning   # консоль Redis
+docker compose exec db psql -U watchtrack       # консоль БД (primary)
+docker compose exec db-replica psql -U watchtrack   # консоль репліки (ЛР6, лише читання)
+docker compose exec redis redis-cli -a watchtrack --no-auth-warning   # консоль Redis (сесії)
+docker compose exec cache redis-cli -a watchtrack --no-auth-warning --scan --pattern "wt:v1:*"   # ключі кешу (ЛР4)
+docker compose exec cache redis-cli -a watchtrack --no-auth-warning monitor   # кожна команда до кешу наживо
 docker compose down -v && docker compose up --build -d                # чистий старт з нуля
 ```
 
@@ -119,13 +139,15 @@ docker compose down -v && docker compose up --build -d                # чист
 python -m venv .venv
 source .venv/bin/activate                       # Windows: .venv\Scripts\activate
 pip install -r requirements-dev.txt
-docker compose -f docker-compose.yml -f docker-compose.debug.yml up -d db redis   # сховища з портами на хості
+docker compose -f docker-compose.yml -f docker-compose.debug.yml up -d db redis cache   # сховища з портами на хості
 # Mac/Linux:
 export DATABASE_URL=postgresql+asyncpg://watchtrack:watchtrack@localhost:5433/watchtrack
 export REDIS_URL=redis://:watchtrack@localhost:6380/0
+export CACHE_URL=redis://:watchtrack@localhost:6381/0
 # Windows PowerShell:
 #   $env:DATABASE_URL="postgresql+asyncpg://watchtrack:watchtrack@localhost:5433/watchtrack"
 #   $env:REDIS_URL="redis://:watchtrack@localhost:6380/0"
+#   $env:CACHE_URL="redis://:watchtrack@localhost:6381/0"
 alembic upgrade head && python -m scripts.seed
 uvicorn app.main:app --reload
 ruff check . && ruff format --check .           # перевірка стилю коду
@@ -217,21 +239,21 @@ erDiagram
 
 ## 3. Специфікація API
 
-Повна інтерактивна специфікація: **Swagger UI** за адресою http://localhost:8000/docs. Щоб викликати захищені ендпоінти зі Swagger, натисни **Authorize** і встав токен з `POST /auth/login`. Усі бізнес-ендпоінти мають префікс `/api/v1`. Кожна відповідь містить заголовки `X-Instance-ID` (який інстанс обробив запит), `X-Worker-PID`, а від балансувальника — `X-LB-Backend` (активний алгоритм), `X-LB-Server` і `X-Request-ID`.
+Повна інтерактивна специфікація: **Swagger UI** за адресою http://localhost:8000/docs. Щоб викликати захищені ендпоінти зі Swagger, натисни **Authorize** і встав токен з `POST /auth/login`. Усі бізнес-ендпоінти мають префікс `/api/v1`. Кожна відповідь містить заголовки `X-Instance-ID` (який інстанс обробив запит), `X-Worker-PID`, `X-Process-Time-Ms`, а від балансувальника — `X-LB-Backend` (активний алгоритм), `X-LB-Server` і `X-Request-ID`. Кешовані ендпоінти (ЛР4, позначені 🗄) додають `X-Cache: HIT | MISS | BYPASS` і `X-Cache-Key`. ЛР6: відповіді, що звертались до БД, містять `X-DB-Node: primary | replica` і `X-DB-Route` (клас консистентності або причина fallback, розділ 11.3).
 
 ### Каталог
 
 | Метод | Шлях | Опис | Коди |
 |---|---|---|---|
 | `POST` | `/titles` | Додати фільм/серіал разом із сезонами та серіями | 201, 422 |
-| `GET` | `/titles` | Каталог: фільтри `type`, `genre`, `year`, пошук `q`, сортування `sort`, пагінація `limit`/`offset` | 200, 422 |
-| `GET` | `/titles/{id}` | Сторінка тайтлу: сезони, середня оцінка, кількість глядачів | 200, 404 |
+| `GET` | `/titles` 🗄 | Каталог: фільтри `type`, `genre`, `year`, пошук `q`, сортування `sort`, пагінація `limit`/`offset` | 200, 422 |
+| `GET` | `/titles/{id}` 🗄 | Сторінка тайтлу: сезони, середня оцінка, кількість глядачів | 200, 404 |
 | `PATCH` | `/titles/{id}` | Часткове оновлення | 200, 404, 422 |
 | `DELETE` | `/titles/{id}` | Видалення (каскадно) | 204, 404 |
 | `POST` | `/titles/{id}/seasons` | Додати сезон | 201, 404, 409, 422 |
-| `GET` | `/titles/{id}/seasons/{n}` | Сезон зі списком серій | 200, 404 |
+| `GET` | `/titles/{id}/seasons/{n}` 🗄 | Сезон зі списком серій | 200, 404 |
 | `POST` | `/titles/{id}/seasons/{n}/episodes` | Вийшла нова серія | 201, 404, 409 |
-| `GET` | `/trending` | Популярне за N днів (`days`, `limit`, `type`). Спільний кеш у Redis, заголовок `X-Cache: HIT/MISS/BYPASS` | 200 |
+| `GET` | `/trending` 🗄 | Популярне за N днів (`days`, `limit`, `type`). Спільний кеш у Redis, заголовок `X-Cache: HIT/MISS/BYPASS` | 200 |
 
 ### Автентифікація: сесії в Redis (ЛР2)
 
@@ -260,9 +282,12 @@ erDiagram
 `GET /users/{id}`, `GET /users/{id}/stats`, а також `/users/{id}/titles…`, `/users/{id}/episodes…` і `/users/{id}/seasons…` повторюють `/me/…`. Вони залишені для сумісності з демонстрацією ЛР1 і будуть закриті авторизацією в лабораторній з безпеки.
 
 Службові ендпоінти:
-- `GET /health` — **readiness** для балансувальника: інстанс, PID, стан БД і Redis. `200` означає «приймай трафік», `503` (БД недоступна) — «виключи з пулу».
+- `GET /health` — **readiness** для балансувальника: інстанс, PID, стан primary і репліки, режим (`read-write` / `read-only`), Redis і кеш. `200` — «приймай трафік» (`ok`, `degraded` без репліки, `read-only` без primary), `503` — недоступні **обидва** вузли БД, «виключи з пулу».
 - `GET /health/live` — **liveness** для Docker: процес живий, залежності не перевіряються.
 - `GET /api/v1/lab/work?cpu_ms=&io_ms=&slow_instance=&slow_ms=` — синтетичне навантаження для експериментів ЛР3 (вмикається `ENABLE_LAB_ENDPOINTS=true`).
+- `GET /api/v1/lab/env`, `GET /api/v1/lab/db-stats` — ЛР5: специфікація середовища (ліміти контейнера, пул, параметри PostgreSQL, кеш) і знімок навантаження на БД (транзакції, активні запити, очікування на lock, зайнятість пулу); k6 опитує їх під час тесту.
+- `GET /api/v1/lab/replication` — ЛР6: LSN primary, стан і відставання репліки (`pg_stat_replication`), LSN отримання/відтворення на репліці; `PUT /api/v1/lab/replication/delay?ms=3000` — штучна затримка застосування WAL на репліці для демонстрації stale read (`ms=0` вимикає).
+- `GET /api/v1/lab/cache/stats` — ЛР4: HIT/MISS/інвалідації з усіх інстансів, стан Redis-кешу; `DELETE /api/v1/lab/cache` — очистити кеш (холодний старт); `DELETE /api/v1/lab/cache/metrics` — обнулити лічильники. Заголовок запиту `X-Cache-Bypass: 1` змушує прочитати з БД в обхід кешу (для порівняння). Усе це лише при `ENABLE_LAB_ENDPOINTS=true`.
 
 ### Формат помилок
 
@@ -281,6 +306,8 @@ erDiagram
 | 422 | `business_rule_violation` | Порушення бізнес-правила (оцінка для `planned`, сезон для фільму) |
 | 429 | `too_many_requests` | 5 невдалих входів поспіль (блокування на 15 хв, заголовок `Retry-After`) |
 | 503 | `state_store_unavailable` | Redis недоступний (сесії), каталог при цьому працює |
+| 503 | `read_only_mode` | ЛР6: primary недоступний — записи тимчасово неможливі, читання працюють з репліки (`Retry-After: 5`) |
+| 503 | `database_unavailable` | ЛР6: потрібного вузла БД немає (strong-операція без primary або обидва вузли недоступні) |
 | 500 | `internal_error` | Непередбачена помилка (деталі тільки в логах сервера) |
 
 ### Приклади запитів
@@ -296,6 +323,9 @@ curl http://localhost:8000/api/v1/titles/1
 
 # Тренди: повтор запиту протягом 60 с дає X-Cache: HIT, навіть з іншого інстансу
 curl -i "http://localhost:8000/api/v1/trending?days=7&limit=5"
+
+# Сторінка тайтлу: перший запит X-Cache: MISS (з БД), повторний — HIT (з Redis-кешу, ЛР4)
+curl -s -o /dev/null -D - http://localhost:8000/api/v1/titles/1 | grep -i x-cache
 ```
 
 ---
@@ -337,7 +367,8 @@ curl -i "http://localhost:8000/api/v1/trending?days=7&limit=5"
 | Сховище | Що зберігає | Консистентність |
 |---|---|---|
 | **PostgreSQL** | бізнес-дані: користувачі, каталог, списки, відмітки | строга (ACID-транзакції) |
-| **Redis** | сесії, кеш трендів, лічильники невдалих входів | сесії й лічильники — атомарні команди; кеш — eventual (TTL 60 с) |
+| **Redis** (`wt-redis`) | сесії, лічильники невдалих входів | атомарні команди |
+| **Redis-кеш** (`wt-cache`, ЛР4) | *копії* відповідей: сторінки тайтлів, сезони, каталог, тренди | тайтли/сезони/каталог — явна інвалідація при записі (+ TTL); тренди — eventual (TTL 60 с) |
 
 **Чому модульний моноліт, а не мікросервіси одразу:**
 - для одного розробника це найменші накладні витрати на розгортання і налагодження;
@@ -351,10 +382,11 @@ curl -i "http://localhost:8000/api/v1/trending?days=7&limit=5"
 - **`lazy="raise"` на всіх зв'язках ORM**: неявне довантаження (джерело N+1) неможливе, кожен зв'язок завантажується явно (`selectinload`).
 - **Індекси під реальні запити**, зокрема GIN на `genres` для фільтра `genres @> ARRAY[...]`.
 - **Ідемпотентні операції запису**: клієнт і балансувальник можуть безпечно повторити запит після збою.
+- **Розподілений кеш** (ЛР4): гарячі читання (сторінка тайтлу, тренди, каталог) не доходять до PostgreSQL, а сам кеш — необов'язкова залежність (graceful degradation).
 
 ### Діаграма контейнерів (C4, рівень Container)
 
-Суцільні лінії — реалізовано (ЛР1–ЛР2). Пунктир — заплановано в наступних роботах. Усі схеми також збережені як PNG у папці `docs/` (для звіту).
+Суцільні лінії — реалізовано (ЛР1–ЛР4). Пунктир — заплановано в наступних роботах. Усі схеми також збережені як PNG у папці `docs/` (для звіту).
 
 ```mermaid
 flowchart TB
@@ -366,7 +398,8 @@ flowchart TB
         api2["<b>api-2</b><br/>[Container: Python, FastAPI]<br/>stateless"]
         api3["<b>api-3</b><br/>[Container: Python, FastAPI]<br/>stateless"]
         db[("<b>Database</b><br/>[Container: PostgreSQL 16]<br/>бізнес-дані")]
-        redis[("<b>State Store</b><br/>[Container: Redis 7, AOF]<br/>сесії, кеш, лічильники")]
+        redis[("<b>State Store</b><br/>[Container: Redis 7, AOF]<br/>сесії, лічильники")]
+        cache[("<b>Distributed Cache</b><br/>[Container: Redis 7, ЛР4]<br/>allkeys-lfu, без persistence")]
         migr["<b>migrate</b> [одноразова задача]<br/>Alembic + демо-дані,<br/>виконується один раз до старту API"]
 
         mq[["Message Broker<br/>[RabbitMQ]"]]:::planned
@@ -381,6 +414,7 @@ flowchart TB
     lb -- "HTTP" --> api3
     api1 & api2 & api3 -- "SQL/TCP 5432" --> db
     api1 & api2 & api3 -- "RESP/TCP 6379" --> redis
+    api1 & api2 & api3 -- "Cache-Aside" --> cache
     migr -- "DDL" --> db
 
     api1 -.->|"AMQP"| mq
@@ -410,21 +444,24 @@ flowchart TB
 
         subgraph services ["Services — бізнес-логіка"]
             direction LR
-            s_auth["auth<br/>вхід, ліміт спроб"] ~~~ s_sessions["sessions<br/>сховище сесій"] ~~~ s_tracking["tracking<br/>статуси, advisory-lock"] ~~~ s_titles["titles"] ~~~ s_stats["stats<br/>тренди + кеш"]
+            s_auth["auth<br/>вхід, ліміт спроб"] ~~~ s_sessions["sessions<br/>сховище сесій"] ~~~ s_tracking["tracking<br/>статуси, advisory-lock<br/>+ інвалідація"] ~~~ s_titles["titles<br/>кеш + інвалідація"] ~~~ s_stats["stats<br/>тренди + кеш"]
         end
 
         orm["SQLAlchemy ORM<br/>+ пул з'єднань"]
         rc["redis.asyncio<br/>+ пул з'єднань"]
+        cc["CacheClient (ЛР4)<br/>Cache-Aside · lock · circuit breaker"]
     end
 
     db[("PostgreSQL")]
     redis[("Redis")]
+    cache[("Redis-кеш")]
 
     client --> mw --> routers
     routers --> dep
     routers --> services
     services --> orm -- "asyncpg" --> db
     services --> rc --> redis
+    services --> cc --> cache
     dep --> rc
 ```
 
@@ -503,10 +540,10 @@ sequenceDiagram
 
 | # | Вузьке місце | Тип обмеження | Напрям усунення (наступні ЛР) |
 |---|---|---|---|
-| BN-1 | Тренди | CPU, I/O | ✅ ЛР2: спільний кеш у Redis з TTL 60 с. Далі: лічильники в Redis (sorted set по днях) |
+| BN-1 | Тренди | CPU, I/O | ✅ ЛР2: спільний кеш у Redis з TTL 60 с. ✅ ЛР4: окремий Redis-кеш, захист від stampede (cold 81 мс → hot 1.5 мс). Далі: лічильники в Redis (sorted set по днях) |
 | BN-2 | Відмітка серії | Connection pool, WAL I/O | Черга подій (RabbitMQ), батч-вставки, PgBouncer, менше round-trip |
-| BN-3 | Сторінка тайтлу | Read amplification | Cache-aside у Redis, денормалізовані лічильники |
-| BN-4 | Пошук | Seq Scan | `pg_trgm` + GIN або OpenSearch, keyset-пагінація |
+| BN-3 | Сторінка тайтлу | Read amplification | ✅ ЛР4: Cache-Aside у Redis + інвалідація при записі (×34 cold→hot, ×17.7 RPS). Далі: денормалізовані лічильники |
+| BN-4 | Пошук | Seq Scan | Частково ЛР4: кеш популярних сторінок каталогу (ключ = хеш параметрів). Далі: `pg_trgm` + GIN або OpenSearch, keyset-пагінація |
 | BN-5 | Статистика | Обчислення на льоту | Інкрементальні агрегати, оновлювані воркером |
 
 Спільна архітектурна точка відмови: **один інстанс PostgreSQL** (SPOF, немає реплік для читання). Розв'язується реплікацією в наступних роботах. Єдиний інстанс API як точку відмови усунено в ЛР2: тепер їх два за балансувальником.
@@ -533,7 +570,7 @@ sequenceDiagram
 | | Діагностика | логи (stdout), `X-Process-Time-Ms`, `X-Worker-PID` | Локальні за природою, на бізнес-логіку не впливають |
 | **2. Shared / Externalized** (спільний для всіх інстансів) | Користувачі, каталог, списки, відмітки | PostgreSQL | ACID-транзакції, строга консистентність |
 | | **Сесії** | Redis `session:<sha256(token)>`, TTL 24 год (ковзний) | Вхід через api-1 працює на api-2; logout діє всюди |
-| | **Кеш трендів** | Redis `cache:trending:v1:<days>:<limit>:<type>`, TTL 60 с | Одна версія кешу на всю систему |
+| | **Кеш трендів** | Redis `cache:trending:v1:<days>:<limit>:<type>`, TTL 60 с (з ЛР4 — окремий Redis-кеш, ключ `wt:v1:stats:trending:…`, розділ 9.4) | Одна версія кешу на всю систему |
 | | **Лічильник невдалих входів** | Redis `login_fail:<username>`, `INCR` + `EXPIRE` 15 хв | Ліміт 5 спроб — на всю систему, а не на інстанс |
 | | **Розподілені блокування** | PostgreSQL `pg_advisory_xact_lock` | Прогрес користувача, міграції, сід — серіалізуються між контейнерами |
 | | Версія схеми БД | таблиця `alembic_version` | Міграції застосовуються один раз |
@@ -1165,15 +1202,794 @@ curl http://localhost:8001/health    # недоступно — порти ре�
 
 ---
 
-## 9. Структура репозиторію
+## 9. ЛР4: Розподілене кешування
+
+**Мета:** розвантажити PostgreSQL на read-intensive сценаріях спільним для всіх реплік кешем у Redis. Реалізувати Cache-Aside, детерміновані ключі, TTL, явну інвалідацію при записі та роботу системи без кешу (fallback).
+
+**Коротко, що зроблено:**
+- окремий контейнер **`wt-cache`** (Redis 7) у мережі `backend`, спільний для `api-1…api-4`;
+- модуль [`app/cache.py`](app/cache.py): Cache-Aside, TTL з jitter, захист від Cache Stampede, circuit breaker;
+- кешуються сторінка тайтлу, сезон, сторінки каталогу і тренди. Кожна мутація після `COMMIT` видаляє саме ті ключі, які зробила застарілими;
+- заголовки **`X-Cache: HIT | MISS | BYPASS`** і **`X-Cache-Key`**, логи операцій, лічильники на `GET /api/v1/lab/cache/stats`;
+- скрипт [`scripts/cache_demo.py`](scripts/cache_demo.py) показує всі пункти захисту і друкує таблиці для звіту.
+
+### 9.1. Аналіз і вибір об'єктів кешування (п. 2.1)
+
+Кешувати варто там, де читань значно більше, ніж записів, коротка застарілість не шкодить, а обчислення дороге. Декомпозиція ендпоінтів WatchTrack за цими критеріями:
+
+| Ендпоінт | Частота читання | Що його змінює (запис) | Допустима застарілість | Вартість для БД | Рішення |
+|---|---|---|---|---|---|
+| **`GET /titles/{id}`** — сторінка тайтлу | **найвища**: у «ніч прем'єри» тисячі людей оновлюють *одну й ту саму* сторінку (крок 1 сценарію, розділ 4) | правка тайтлу, новий сезон/серія, зміна оцінки чи статусу в чиємусь списку — рідко | секунди; після власної зміни — 0 | 3 SQL, зокрема `AVG(rating)`, `COUNT(...)` по **всіх** записах `user_titles` тайтлу (BN-3) | ✅ **головний сценарій** |
+| `GET /trending` | кожне відкриття головної | кожна відмітка будь-якого користувача (сотні/с) | 60 с: тренди за 7 днів помітно не змінюються за хвилину | найважчий агрегат системи (BN-1) | ✅ кешувався з ЛР2, перенесено в новий шар |
+| `GET /titles/{id}/seasons/{n}` | часто (крок 2 сценарію прем'єри) | лише вихід нової серії | 0 після зміни | JOIN сезону й серій | ✅ |
+| `GET /titles?…` — каталог | часто, але комбінацій параметрів дуже багато | створення, зміна, видалення тайтлу | хвилини | `ILIKE` + `COUNT(*)` + `OFFSET` (BN-4) | ✅ популярні комбінації, короткий TTL |
+| `GET /me/titles/{id}/progress`, `/me/stats` | часто, але **персонально** | кожна відмітка цього ж користувача | 0: користувач має одразу бачити свою відмітку | помірна | ❌ ключ на кожного користувача дає низький hit ratio, а інвалідувати довелося б на кожну відмітку |
+| `GET /auth/me` (сесія) | кожен запит | — | — | — | вже в Redis, але це **стан**, а не кеш (ЛР2) |
+| `POST` / `PUT` / `PATCH` / `DELETE` | — | — | — | — | ❌ записи не кешуються, вони інвалідують кеш |
+
+**Чому сторінка тайтлу.** Співвідношення читань і записів. За оцінкою з розділу 4 у пік це **~8 000 читань/с** по одному тайтлу. Записів, що змінюють сторінку тайтлу, мало: вона залежить від `titles`, `seasons`, `episodes` і `user_titles`, але **не** від `episode_watches`. Тому з ~850 відміток серій на секунду кеш інвалідує лише ті, що змінили статус у списку (перша серія → `watching`, остання → `completed`), а таких одиниці. Без кешу ж кожен перегляд сторінки рахує агрегати по сотнях тисяч рядків. Вимірювання (9.6): **×34** на один запит і **×17.7** RPS під навантаженням.
+
+### 9.2. Інтеграція розподіленого кешу (п. 2.2)
+
+Кеш — окремий контейнер `wt-cache` у мережі `backend` (див. `docker-compose.yml`). Усі репліки отримують однаковий `CACHE_URL=redis://:…@cache:6379/0`, тому доступ до кешу рівноправний: значення, яке поклав `api-1`, одразу віддає `api-2` (крок 3–4 у `cache_demo`).
+
+**Чому окремий Redis, а не той, де сесії (ЛР2).** Сесії й кеш мають протилежні вимоги:
+
+| | `wt-redis` — **стан** (ЛР2) | `wt-cache` — **кеш** (ЛР4) |
+|---|---|---|
+| Що зберігає | сесії, лічильники невдалих входів | **копії** даних з PostgreSQL |
+| Втрата даних | недопустима: усіх розлогінить | допустима: дані перерахуються з БД |
+| Persistence | AOF + volume `redisdata` | **вимкнено** (`--save "" --appendonly no`): після перезапуску кеш порожній і не віддасть застарілого |
+| Нестача пам'яті | витіснення заборонене | `maxmemory 64mb` + **`allkeys-lfu`**: витісняються найрідше читані ключі |
+| Без нього | вхід → `503`, каталог працює | **усе працює**, читання йдуть у БД (`X-Cache: BYPASS`) |
+| `depends_on` у реплік | так | **ні**: кеш — необов'язкова залежність |
+
+Якщо поставити кеш в один Redis із сесіями, то при `allkeys-*` під тиском пам'яті Redis почав би витісняти сесії, а при `noeviction` запис у кеш падав би з помилкою OOM.
+
+### 9.3. Реалізація Cache-Aside (п. 2.3)
+
+Код: `CacheClient.get_or_load()` у [`app/cache.py`](app/cache.py). Сервіси викликають його так:
+
+```python
+# app/services/titles.py
+return await cache.get_or_load(
+    title_key(title_id),  # wt:v1:catalog:title:1
+    TitleDetails,  # модель для (де)серіалізації JSON
+    lambda: get_title_details(session, title_id),  # «як прочитати з БД» — викликається лише при MISS
+    settings.cache_ttl_title_seconds,  # 300 с
+    entity="title",
+)
+```
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Клієнт
+    participant LB as HAProxy
+    participant A as api-N (будь-який)
+    participant K as Redis-кеш (wt-cache)
+    participant DB as PostgreSQL
+
+    C->>LB: GET /api/v1/titles/1
+    LB->>A: Least Connections / RR
+    A->>K: GET wt:v1:catalog:title:1  (1. Key Lookup)
+    alt Cache Hit
+        K-->>A: JSON
+        A-->>C: 200 · X-Cache: HIT (~1 мс, БД не чіпаємо)
+    else Cache Miss
+        K-->>A: nil
+        A->>K: SET …:title:1:lock NX PX 3000  (захист від stampede)
+        A->>DB: SELECT тайтл, сезони, AVG/COUNT
+        DB-->>A: рядки
+        A->>K: SET wt:v1:catalog:title:1 JSON EX 300±10%
+        A->>K: DEL …:title:1:lock
+        A-->>C: 200 · X-Cache: MISS (~40 мс)
+    else Redis недоступний (помилка або circuit breaker)
+        A->>DB: SELECT … напряму
+        A-->>C: 200 · X-Cache: BYPASS
+    end
+```
+
+**Покроково:**
+1. **Key Lookup.** `GET` ключа (одним pipeline разом з лічильником метрик — один round-trip).
+2. **Cache Hit.** JSON → Pydantic-модель → відповідь. До PostgreSQL запит не доходить.
+3. **Cache Miss.** Запит бере короткий lock (`SET …:lock NX PX 3000`), читає з БД і кладе результат з TTL. Якщо lock уже зайнятий (той самий ключ саме рахує інший запит, можливо на іншому інстансі), запит до 300 мс чекає готового значення, а не йде в БД. Перевірено: **60 одночасних холодних запитів на 3 інстанси → 1 звернення до БД**, 59 відповідей `HIT`.
+4. **Помилка Redis.** Відповідь з БД (`BYPASS`), а circuit breaker на 5 с вимикає звернення до Redis, щоб кожен запит не чекав таймаут з'єднання (0.25 с).
+
+**Що кладемо в кеш:** готову відповідь API (JSON серіалізованої Pydantic-моделі), а не ORM-об'єкти. Так HIT не потребує ні БД, ні повторної серіалізації, а будь-який інстанс читає те, що поклав інший.
+
+**404 не кешуються:** `NotFoundError` з loader'а проходить наскрізь, і в кеш нічого не потрапляє (див. Cache Penetration у 9.9).
+
+### 9.4. Схема ключів і політика TTL (п. 2.4)
+
+**Шаблон:** `wt:v1:<domain>:<entity>:<id>[:<params>]`
+
+| Ключ | Приклад | Що лежить |
+|---|---|---|
+| `wt:v1:catalog:title:{title_id}` | `wt:v1:catalog:title:1` | сторінка тайтлу (`TitleDetails`) |
+| `wt:v1:catalog:season:{title_id}:{number}` | `wt:v1:catalog:season:1:2` | сезон 2 тайтлу 1 зі списком серій |
+| `wt:v1:catalog:list:{ver}:{params_hash}` | `wt:v1:catalog:list:1796071263475416290:58f6ba28216f4e25` | сторінка каталогу з фільтрами |
+| `wt:v1:stats:trending:{ver}:d{days}:l{limit}:t{type}` | `wt:v1:stats:trending:179…147:d7:l10:tall` | тренди |
+| `wt:v1:catalog:list:ver`, `wt:v1:stats:trending:ver` | — | поточна версія простору ключів (див. нижче) |
+| `{ключ}:lock` | `wt:v1:catalog:title:1:lock` | lock перерахунку (stampede), живе ≤ 3 с |
+| `wt:v1:metrics:cache` | — | HASH лічильників HIT/MISS/інвалідацій |
+
+**Чому колізії виключені:**
+- **Префікс `wt`** відділяє простір застосунку, **`v1`** — версію формату даних. Змінилася схема відповіді (нове поле) → `v2`, і старі значення просто перестають читатися та зникають за TTL, без ручного очищення.
+- **domain:entity** (`catalog:title`, `catalog:season`, `stats:trending`) не дає ключам різних сутностей з однаковим id збігтися: `title:1` ≠ `season:1:1`.
+- **У ключі є ВСІ параметри, що впливають на відповідь.** Для каталогу їх 7 (`type`, `genre`, `year`, `q`, `sort`, `limit`, `offset`). Вони нормалізуються (регістр, зайві пробіли), серіалізуються в канонічний JSON з відсортованими ключами і хешуються: `sha1(…)[:16]`, тобто 64 біти. `?genre=Drama&type=series` і `?type=series&genre=drama` дають **один** ключ, бо результат БД для них однаковий. Імовірність колізії 64-бітного хешу на тисячах комбінацій мізерна (~10⁻¹²).
+- **Версія простору ключів (`ver`) для списків.** Будь-яка зміна каталогу може зачепити тисячі різних сторінок-комбінацій. Шукати й видаляти їх (`SCAN`/`KEYS`) дорого, тому мутація просто записує нову версію (`SET …:ver <time_ns>`). Усі старі сторінки стають недосяжними за O(1) і зникають за TTL або витісняються LFU. Версія — це час у наносекундах, а не лічильник: навіть якщо ключ версії витіснять, нова версія буде унікальною і система не повернеться до старих сторінок.
+
+**Регламент TTL** (налаштовується в `.env`):
+
+| Дані | TTL | Явна інвалідація | Обґрунтування |
+|---|---|---|---|
+| Сторінка тайтлу | **300 с** ± 10% | так, при кожній мутації, що її стосується | Свіжість після запису гарантує інвалідація. TTL — лише страховка на випадок пропущеної інвалідації (Redis «блимнув» під час запису), тобто максимальний час застарілості в найгіршому випадку |
+| Сезон | **600 с** ± 10% | так (нова серія, видалення тайтлу) | змінюється вкрай рідко |
+| Сторінка каталогу | **120 с** ± 10% | так (зміна версії) | комбінацій параметрів багато, тож короткий TTL обмежує пам'ять (рідкісні комбінації швидко зникають) |
+| Тренди | **60 с** ± 10% | лише при перейменуванні/видаленні тайтлу | **Expiration**: агрегат змінюється з кожною відміткою, інвалідувати на кожну відмітку = не мати кешу. Бізнес допускає хвилинне запізнення |
+
+**±10% jitter** (`ttl_with_jitter`): ключі, покладені одночасно (наприклад, після холодного старту), протухають у різний час, а не всі разом. Це захист від Cache Avalanche.
+
+### 9.5. Інвалідація кешу (п. 2.5)
+
+Принцип: **запис → `COMMIT` у PostgreSQL → `UNLINK` залежних ключів** (або зміна версії простору). Наступне читання дає `MISS` і кладе в кеш свіже значення.
+
+| Операція | Де в коді | Що інвалідується |
+|---|---|---|
+| `POST /titles` | `titles.create_title` | версія списків каталогу (новий тайтл має з'явитися в каталозі) |
+| `PATCH /titles/{id}` | `titles.update_title` | `title:{id}` + версії каталогу **і трендів** (назва є в картках трендів) |
+| `DELETE /titles/{id}` | `titles.delete_title` | `title:{id}`, **усі** `season:{id}:*` (номери читаються до видалення) + версії каталогу й трендів |
+| `POST /titles/{id}/seasons` | `titles.add_season` | `title:{id}` (список сезонів), `season:{id}:{n}` |
+| `POST …/seasons/{n}/episodes` | `titles.add_episode` | `title:{id}` (`episodes_count`), `season:{id}:{n}` (список серій) |
+| `PUT /me/titles/{id}`, `PUT /users/{u}/titles/{id}` | `tracking.upsert_user_title` | `title:{id}` (`avg_rating`, `ratings_count`, `viewers_count`) |
+| `DELETE /me/titles/{id}` | `tracking.remove_user_title` | `title:{id}` |
+| `POST/DELETE …/episodes/{e}/watch`, `POST …/seasons/{s}/watch` | `tracking.mark_* / unmark_episode` | `title:{id}` **лише якщо змінився статус** у списку (`_sync_status` повертає прапорець) |
+
+**Рішення, які варто пояснити на захисті:**
+1. **Інвалідація в сервісному шарі, а не в роутерах.** І `/me/…`, і `/users/{id}/…`, і `scripts/seed.py` викликають ті самі сервіси, тож жоден шлях запису не обходить інвалідацію.
+2. **Після `COMMIT`, а не до.** Якщо видалити ключ до коміту, паралельний читач може встигнути покласти в кеш *старі* дані з БД (транзакція ще не видима), і вони житимуть до кінця TTL.
+3. **Видаляємо (`DEL`), а не оновлюємо (`SET` нового значення).** Два паралельні записувачі можуть виконати `SET` у зворотному порядку, і в кеші залишиться старіша версія. `DEL` ідемпотентний, а свіже значення лінива загрузка покладе сама.
+4. **Інвалідація виконується навіть при відкритому circuit breaker.** Записи рідкісні, а пропущена інвалідація означає застарілі дані до TTL.
+5. **Відмітка серії, що не змінила статус, кеш не чіпає.** Сторінка тайтлу від `episode_watches` не залежить, тож у «ніч прем'єри» кеш не «вимивається» потоком відміток.
+
+**Межі консистентності (чесно):**
+- *Гонка «читач з MISS vs записувач»:* читач прочитав з БД старе значення, записувач закомітив і видалив ключ, а тоді читач поклав старе. Вікно — мілісекунди, наслідок обмежений TTL (300 с). Повне усунення — «відкладене повторне видалення» (delayed double delete) або версіонування значень. Для сторінки тайтлу ризик прийнятний.
+- *Redis недоступний у момент запису:* інвалідація не вдалася (WARNING у лозі). Якщо Redis *перезапустився*, кеш порожній (persistence вимкнено), і застарілих даних немає. Якщо була мережева «блимавка», застарілість обмежена TTL.
+
+### 9.6. Метрики, продуктивність і відмови (п. 2.6)
+
+#### Як видно джерело даних
+
+| Засіб | Приклад |
+|---|---|
+| Заголовки відповіді | `X-Cache: HIT` · `X-Cache-Key: wt:v1:catalog:title:1` · `X-Process-Time-Ms: 1.2` · `X-Instance-ID: api-2` |
+| Логи інстансу (`docker compose logs -f api-1`) | `INFO watchtrack.cache: MISS wt:v1:catalog:title:1 → DB 41.3 ms, stored with TTL 287s`<br/>`INFO watchtrack.cache: INVALIDATE wt:v1:catalog:title:1 bump wt:v1:catalog:list:ver … (title 1 updated)`<br/>`WARNING watchtrack.cache: Cache unavailable (GET: ConnectionError) → BYPASS, direct DB reads for 5s`<br/>HIT логуються на рівні DEBUG (`LOG_LEVEL=DEBUG`), щоб не засмічувати лог під навантаженням |
+| Спільні лічильники | `GET /api/v1/lab/cache/stats`: lookups/hits/misses/hit_ratio по сутностях, кількість інвалідацій, пам'ять, політика витіснення, `evicted_keys` |
+
+Перевірка вручну (через балансувальник):
+
+```bash
+# Mac (Terminal)
+curl -s -X DELETE http://localhost:8000/api/v1/lab/cache          # холодний старт
+for i in 1 2 3; do curl -s -o /dev/null -D - http://localhost:8000/api/v1/titles/1 | grep -iE "x-cache:|x-instance|x-process"; echo; done
+```
+
+```powershell
+# Windows (PowerShell)
+Invoke-RestMethod -Method Delete http://localhost:8000/api/v1/lab/cache
+1..3 | ForEach-Object { $r = Invoke-WebRequest http://localhost:8000/api/v1/titles/1 -UseBasicParsing; "$($r.Headers['X-Cache'])  $($r.Headers['X-Instance-ID'])  $($r.Headers['X-Process-Time-Ms']) мс" }
+```
+
+Очікувано: `MISS api-1 ~40 мс`, `HIT api-2 ~1 мс`, `HIT api-3 ~1 мс`.
+
+#### Результати: Cold vs Hot
+
+> **Про цифри.** Отримано на тестовому стенді (Linux, 2 vCPU, PostgreSQL 16 і два Redis 7 нативно, без Docker) після `scripts.bulk_viewers`: 200 000 глядачів у тайтлу 1, як у популярного серіалу в «ніч прем'єри». На демо-даних (3 користувачі) холодний запит займає лише кілька мс. Абсолютні значення залежать від заліза, співвідношення — ні. Повторити й замінити своїми: `docker compose run --rm tester scripts.cache_demo --only latency`.
+
+Одиночні запити, медіана з 30, час обробки на сервері (`X-Process-Time-Ms`) і повний час HTTP-запиту з боку клієнта:
+
+| Ендпоінт | Cold (MISS), сервер | Hot (HIT), сервер | Прискорення | Cold, клієнт | Hot, клієнт |
+|---|---|---|---|---|---|
+| Сторінка тайтлу `/titles/1` | 41.1 мс | 1.2 мс | **×34.2** | 42.3 мс | 2.3 мс |
+| Тренди за 7 днів `/trending?days=7&limit=10` | 81.1 мс | 1.5 мс | **×54.0** | 82.2 мс | 2.4 мс |
+| Каталог з фільтром `/titles?type=series&sort=-year` | 3.8 мс | 1.2 мс | **×3.2** | 4.7 мс | 2.0 мс |
+| Сезон `/titles/1/seasons/1` | 4.5 мс | 0.9 мс | **×5.0** | 5.4 мс | 1.6 мс |
+
+Hot-запит коштує ~1 мс незалежно від обсягу даних: це один `GET` у Redis і десеріалізація JSON. Cold-запит росте з популярністю тайтлу. Найбільший виграш саме там, де найбільше даних і читань.
+
+Під навантаженням (`cache_demo --only bench`: 32 з'єднання, 10 с, `GET /titles/1`, один інстанс):
+
+| Режим | RPS | p50, мс | p95, мс | p99, мс | 5xx |
+|---|---|---|---|---|---|
+| Без кешу (`X-Cache-Bypass` → БД) | 54.7 | 576.1 | 856.5 | 1142.6 | 0 |
+| З кешем (HIT → Redis) | **966.8** | **31.3** | **42.4** | **97.1** | 0 |
+
+**×17.7 пропускної здатності, p95 нижчий у 20 разів.** Без кешу кожен запит рахує `AVG/COUNT` по 200 тис. рядків, і в БД утворюється черга. З кешем 99.99% запитів (`X-Cache: HIT=…, MISS=1`) до БД не доходять, і вузьким місцем стає CPU процесу Python, а не PostgreSQL. Це напряму відповідає висновку ЛР3 (8.7): наступна межа після масштабування — PostgreSQL. Кеш знімає з неї read-навантаження.
+
+**Cache Stampede (перевірено):** кеш очищено, 60 паралельних запитів `GET /titles/2` на 3 інстанси → у логах **один** `MISS … → DB`, у відповідях 59 × `HIT` і 1 × `MISS`.
+
+#### Fallback testing: відмова кешу
+
+```bash
+docker stop wt-cache                                         # аварійна зупинка Redis-кешу
+docker compose run --rm tester scripts.cache_demo --only fallback
+docker start wt-cache                                        # через ≤ 5 с знову MISS → HIT
+```
+
+| Сценарій | Поведінка |
+|---|---|
+| `docker stop wt-cache` | Усі читання → `200`, `X-Cache: BYPASS` (дані з PostgreSQL). Запис працює (інвалідація — WARNING у лозі). Вхід працює (сесії в `wt-redis`). `/health` → `200`, `"cache": "unavailable (direct DB reads)"`: вузли **не** виключаються з пулу HAProxy |
+| `docker start wt-cache` | Health check (`PING` щосекунди) або перший запит після 5 с закриває circuit breaker → `MISS`, потім `HIT`. Кеш порожній, тож застарілих даних немає |
+| `docker pause wt-cache` (завислий Redis) | Перший запит чекає таймаут 0.25 с, далі circuit breaker 5 с не чіпає Redis → `BYPASS` без затримок |
+| `docker stop wt-redis` (сесії, ЛР2) | Кеш і каталог працюють (`HIT`), вхід → `503 state_store_unavailable`, `/health` → `degraded` |
+| `docker stop wt-cache wt-redis` | Каталог працює з БД, вхід → `503` |
+
+Ціна деградації: пропускна здатність падає до рівня «без кешу» (таблиця вище), але помилок немає. Для піку «ночі прем'єри» відмова кешу означала б різке навантаження на PostgreSQL (див. Cache Avalanche у 9.9). Тому в продакшні кеш дублюють (Redis Sentinel / Cluster), а не покладаються лише на fallback.
+
+### 9.7. Оновлена архітектура з шаром розподіленого кешу
+
+```mermaid
+flowchart TB
+    client(["👤 Клієнт — браузер / Postman / curl"])
+
+    subgraph edge ["мережа edge — єдиний опублікований порт"]
+        lb["<b>HAProxy 2.8</b> :8000<br/>RR · LeastConn · Weighted · IP Hash"]
+    end
+
+    subgraph backend ["мережа backend — internal: true"]
+        subgraph pool ["Upstream-пул (stateless, однаковий образ)"]
+            direction LR
+            a1["api-1<br/>CacheClient"] ~~~ a2["api-2<br/>CacheClient"] ~~~ a3["api-3<br/>CacheClient"]
+        end
+        cache[("<b>Distributed Cache — wt-cache</b><br/>Redis 7 · без persistence<br/>maxmemory 64 MB · allkeys-lfu<br/>catalog:title / season / list<br/>stats:trending · TTL 60–600 с")]
+        subgraph state ["Джерела правди / стан"]
+            direction LR
+            pg[("<b>PostgreSQL</b><br/>бізнес-дані")]
+            redis[("<b>wt-redis</b><br/>сесії, ліміт входів<br/>AOF")]
+        end
+    end
+
+    client -- "HTTP" --> lb --> pool
+    pool -- "① GET ключа · HIT ≈ 1 мс" --> cache
+    pool -- "② MISS / BYPASS: SQL" --> pg
+    pool -. "③ запис: COMMIT → DEL ключів" .-> cache
+    pool -- "сесії (кожен запит з токеном)" --> redis
+```
+
+Кеш — окремий шар *між* stateless-репліками і PostgreSQL, спільний для всіх реплік. Він не є джерелом правди: його можна очистити чи вимкнути без втрати даних.
+
+PNG для звіту: `docs/lr4-distributed-cache.png` (ця схема) і `docs/lr4-sequence-cache-aside.png` (послідовність Cache-Aside з 9.3). C4-схеми розділу 5 (`docs/c4-container.png`, `docs/c4-component.png`) теж оновлено.
+
+### 9.8. Теоретичні питання
+
+**Cache Stampede / Thundering Herd.** Популярний ключ протух або його інвалідували, і в цю мить сотні запитів одночасно отримують MISS та всі разом ідуть у БД рахувати *те саме*. БД отримує сплеск важких запитів саме тоді, коли кеш мав би її захищати. «Thundering herd» — загальна назва ситуації, коли багато очікувачів прокидаються на одну подію. Захист у WatchTrack — **request coalescing через розподілений lock**: перший запит бере `SET key:lock NX PX 3000` і рахує, решта (на будь-якому інстансі) до 300 мс чекають готового значення. Перевірено: 60 одночасних → 1 запит у БД. Альтернативи: *probabilistic early expiration* (XFetch: значення перераховується трохи раніше TTL з імовірністю, що зростає ближче до кінця), *stale-while-revalidate* (віддаємо застаріле, поки один процес оновлює), фоновий прогрів популярних ключів.
+
+**Cache Avalanche.** Масове одночасне зникнення кешу: (а) багато ключів покладено одночасно з однаковим TTL і вони одночасно протухають; (б) кеш-сервер упав або перезапустився порожнім. Навантаження з усіх ключів одразу падає на БД. У WatchTrack: **jitter ±10% TTL** розносить протухання в часі; різні TTL для різних типів даних; **circuit breaker** не дає кожному запиту чекати таймаут Redis; `maxconn` у HAProxy (ЛР3) обмежує одночасні запити на вузол і, відповідно, на БД. Від падіння самого кешу захищає реплікація Redis (Sentinel / Cluster) і прогрів після старту. Це наступний крок, у межах ЛР не реалізовано.
+
+**Cache Penetration (додатково).** Запити до неіснуючих даних (`/titles/999999`) ніколи не потрапляють у кеш і завжди йдуть у БД. Зловмисник може перебирати id. Захист: кешувати «порожню» відповідь з коротким TTL (negative caching) або Bloom-фільтр існуючих id. Зараз 404 не кешуються свідомо, бо інакше після `POST /titles` новий тайтл був би «невидимим» до TTL. При потребі — negative cache з TTL 5–10 с + інвалідація при створенні.
+
+**Стратегії витіснення (Eviction): LRU vs LFU.** Коли `maxmemory` вичерпано, Redis має щось видалити:
+- **LRU (Least Recently Used)** — видаляє ключ, до якого найдовше не зверталися. Простий і добрий для «свіжість = цінність». Слабке місце: одноразовий прохід (бот обходить увесь каталог, експорт) «вимиває» популярні ключі, бо кожен просканований ключ стає «нещодавнім».
+- **LFU (Least Frequently Used)** — видаляє ключ з найменшою частотою звернень. У Redis це логарифмічний лічильник 8 біт із загасанням у часі (`lfu-decay-time`), тож колись популярне поступово «остигає». Стійкий до сканувань.
+- В обох випадках Redis не веде точних списків, а бере вибірку (`maxmemory-samples`, 5 ключів) і витісняє найгірший — апроксимація заради O(1).
+- Інші політики: `volatile-*` (лише ключі з TTL), `volatile-ttl` (найближчий до протухання), `allkeys-random`, `noeviction` (помилка на запис — для сховищ стану, як наш `wt-redis`).
+- **Наш вибір — `allkeys-lfu`:** навантаження WatchTrack різко нерівномірне (у «ніч прем'єри» один тайтл отримує більшість читань), а пошук і пагінація каталогу генерують багато одноразових ключів. LFU тримає гарячі сторінки тайтлів, а рідкісні комбінації фільтрів витісняє першими. Змінюється в `.env`: `CACHE_EVICTION_POLICY`.
+
+**Expiration vs Invalidation.**
+
+| | Expiration (протухання за TTL) | Invalidation (явна інвалідація) |
+|---|---|---|
+| Хто ініціює | час: Redis сам видаляє ключ після TTL | застосунок: операція запису видаляє ключ |
+| Коли дані стають свіжими | не пізніше ніж через TTL після зміни | одразу після `COMMIT` |
+| Консистентність | eventual, застарілість ≤ TTL | «read-your-writes»: наступне читання бачить зміну |
+| Складність | мінімальна: не треба знати, хто що змінює | треба знати всі залежності ключа від таблиць (див. матрицю 9.5) |
+| У WatchTrack | **тренди**: змінюються з кожною відміткою, хвилинна застарілість прийнятна | **сторінка тайтлу, сезон, каталог**: після правки чи оцінки користувач має одразу бачити результат |
+
+Вони доповнюють одне одного: для тайтлу інвалідація дає свіжість, а TTL 300 с — страховку, якщо інвалідацію було пропущено. Ключ ніколи не живе вічно.
+
+### 9.9. Сценарій демонстрації на захисті
+
+```bash
+docker compose up --build -d && docker compose ps           # wt-cache: healthy
+docker compose run --rm tester scripts.bulk_viewers         # 200 тис. глядачів → помітна різниця cold/hot (≈5 с)
+
+# 1. Hit / Miss (+ спільний кеш між інстансами)
+docker compose run --rm tester scripts.cache_demo --only hitmiss
+docker compose logs --tail 30 api-1 api-2                    # рядки watchtrack.cache: MISS … → DB 41 ms, stored with TTL …
+
+# 2. Інвалідація: PATCH / оцінка / нова серія / DELETE → наступне читання MISS зі свіжими даними
+docker compose run --rm tester scripts.cache_demo --only invalidation
+
+# 3. Продуктивність: cold vs hot і навантаження з кешем / без
+docker compose run --rm tester scripts.cache_demo --only latency
+docker compose run --rm tester scripts.cache_demo --only bench
+
+# 4. Fallback
+docker stop wt-cache
+docker compose run --rm tester scripts.cache_demo --only fallback   # усе 200, X-Cache: BYPASS
+docker start wt-cache
+
+# Метрики HIT/MISS з усіх інстансів (Windows PowerShell: curl.exe замість curl)
+curl http://localhost:8000/api/v1/lab/cache/stats
+```
+
+Наприкінці можна прибрати синтетичних глядачів: `docker compose run --rm tester scripts.bulk_viewers --remove`.
+
+## 10. ЛР5: Навантажувальне тестування та Performance Baseline
+
+**Мета:** замінити суб'єктивне «працює швидко» кількісним профілем системи: Throughput, Latency p50/p95/p99, Error Rate по кожному ступеню навантаження. Знайти точку насичення й первинне вузьке місце, виміряти ефект масштабування (1 vs N) і кешу (cold vs warm), зафіксувати картку **System Performance Baseline**.
+
+**Коротко, що зроблено:**
+- директорія [`load-tests/`](load-tests/): три декларативні k6-сценарії (A — читання, B — запис, C — наскрізний workflow) і спільна бібліотека;
+- кожен прогін: **warm-up → 10 → 25 → 50 → 100 → 200 VUs** (по 30 с), метрики окремо для кожного ступеня; паралельно щосекунди знімається стан PostgreSQL і пулу з'єднань;
+- фіксовані **ліміти CPU/RAM** для кожного контейнера (специфікація середовища) і **окремий контейнер-генератор k6** зі своїм лімітом;
+- [`load-tests/report.py`](load-tests/report.py) будує таблиці, графіки (`docs/lr5-*.svg`), визначає точку насичення та вузьке місце і вписує результати в розділ 10.6.
+
+### 10.1. Інструмент і структура `load-tests/`
+
+**k6** (Grafana k6 1.8, офіційний Docker-образ `grafana/k6`). Чому k6, а не Locust чи Gatling:
+- сценарій — це JavaScript-код у репозиторії: відтворюваний і придатний для рев'ю. У Locust генератор на Python з GIL сам стає вузьким місцем при сотнях RPS на ядро. Gatling потребує JVM і Scala/Java DSL;
+- з коробки є перцентилі, сценарії з різними **executor'ами** (закрита модель `constant-vus` і відкрита `constant-arrival-rate`, потрібна для теми Coordinated Omission), теги й submetrics для розбивки по ступенях;
+- генератор написаний на Go: один контейнер з 2 CPU видає тисячі RPS, тож не обмежує вимірювання.
+
+```
+load-tests/
+├── lib/common.js            # профіль навантаження, метрики по ступенях, моніторинг БД, зведення результатів
+├── scenario-a-read.js       # Scenario A — Read-Intensive
+├── scenario-b-write.js      # Scenario B — Write-Intensive
+├── scenario-c-workflow.js   # Scenario C — Complex Workflow
+├── report.py                # таблиці, SVG-графіки, картка Baseline → README, REPORT.md
+├── REPORT.md                # повний звіт останнього прогону (генерується)
+└── results/                 # <сценарій>-<мітка>.json — сирі результати кожного прогону
+```
+
+### 10.2. Сценарії навантаження (п. 2.1)
+
+| Сценарій | Тип | Що робить одна ітерація | Ресурсний профіль |
+|---|---|---|---|
+| **A** `scenario-a-read.js` | Read-Intensive | 1 запит: 50% сторінка тайтлу (популярність за Ципфом — тайтл 1 «гарячий», як серіал прем'єри), 15% сезон, 20% каталог з фільтрами, 10% тренди, 5% пошук | Redis-кеш (ЛР4), CPU реплік API (HTTP + JSON), PostgreSQL лише при MISS і для пошуку |
+| **B** `scenario-b-write.js` | Write-Intensive | 1 запис від імені свого користувача: 50% відмітити серію, 20% зняти відмітку, 25% оцінка/статус, 5% створити новий тайтл | транзакції PostgreSQL (fsync WAL на COMMIT), advisory-lock (user, title), пул з'єднань, інвалідація кешу |
+| **C** `scenario-c-workflow.js` | Complex Workflow | 7 кроків «ночі прем'єри»: каталог → сторінка серіалу → мій прогрес → сезон → **відмітити наступну серію** → тренди → моя статистика (кожна 5-та) | усе разом: кеш, сесія в Redis на кожен запит, обчислення прогресу (COUNT), запис з блокуванням |
+
+Тестові користувачі `lt5_u001…lt5_u200` створюються в `setup()` один раз і далі використовуються повторно. Кожен VU працює від свого користувача. Тайтли, створені сценарієм B (`lt5-…`), видаляє `teardown()`.
+
+### 10.3. Контур тестування — Baseline Environment Specification (п. 2.2)
+
+| Компонент | Кількість | Ліміт CPU / RAM (`.env`) | Конфігурація |
+|---|---|---|---|
+| API (FastAPI, Uvicorn) | 3 репліки (`api-1…3`), 1 процес кожна | **1.0 CPU / 512 MB** кожна (`API_CPUS`, `API_MEMORY`) | пул БД 10 + 10 overflow на репліку |
+| HAProxy | 1 | 1.0 CPU / 256 MB | Least Connections, `maxconn 16` на вузол, черга 15 с (ЛР3) |
+| PostgreSQL 16 | 1 | **2.0 CPU / 1 GB** (`DB_CPUS`, `DB_MEMORY`) | `max_connections=100`, `shared_buffers=128MB`, `work_mem=4MB` (явно в `command`) |
+| Redis (сесії) | 1 | 0.5 CPU / 256 MB | AOF |
+| Redis-кеш | 1 | 0.5 CPU / 256 MB | 64 MB, `allkeys-lfu`, TTL 60–600 с (ЛР4) |
+| **k6 (генератор)** | 1 | **2.0 CPU / 1 GB** (`K6_CPUS`) | окремий контейнер у мережі `backend` |
+
+Фактичні значення кожного прогону (ліміти cgroup, CPU/RAM VM Docker, версія та параметри PostgreSQL, стан кешу, кількість вузлів у пулі HAProxy) скрипт зчитує автоматично: `GET /api/v1/lab/env` і статистику HAProxy. Вони потрапляють у JSON результату й у звіт, тож специфікацію середовища не доводиться заповнювати вручну.
+
+**Ізоляція генератора і системи, що тестується (п. 2.2.3):**
+1. **Ліміти CPU/RAM на кожен контейнер.** Генератор (2 CPU) і SUT (3 × 1 CPU API + 2 CPU БД + …) не відбирають ресурси одне в одного, а 1 vs N реплік порівнюються чесно: кожна репліка має рівно 1 CPU.
+2. **k6 ходить у балансувальник усередині мережі `backend`** (`http://lb:8080`), а не через `localhost:8000`. Port-forwarding Docker Desktop на Windows/Mac — це окремий проксі-процес, який додає затримку і сам стає вузьким місцем.
+3. **Моніторинг легкий:** 1 запит на секунду до `/lab/db-stats`, в окремому сценарії й поза метриками навантаження.
+4. **Обмеження, яке лишається:** усе працює на одному ПК, тож CPU хоста спільний. Ідеальна ізоляція — k6 на іншій машині: `k6 run -e BASE_URL=http://<IP>:8000 scenario-a-read.js`. Під час тесту дивись `docker stats`: якщо k6 упирається у свої 200% CPU, вимірювання некоректне.
+
+### 10.4. Профіль навантаження: Warm-up і Staging Ramp-Up (п. 2.3)
+
+```
+ VUs
+ 200 ┤                                                    ┌────────┐
+ 100 ┤                                         ┌────────┐ │        │
+  50 ┤                              ┌────────┐ │        │ │        │
+  25 ┤                   ┌────────┐ │        │ │        │ │        │
+  10 ┤        ┌────────┐ │        │ │        │ │        │ │        │
+   5 ┤┌──────┐│        │ │        │ │        │ │        │ │        │
+     └┴──────┴┴────────┴─┴────────┴─┴────────┴─┴────────┴─┴────────┴──→ час
+      warm-up  ступінь 1   ступінь 2  ступінь 3  ступінь 4  ступінь 5
+       20 с      30 с        30 с       30 с       30 с       30 с     (+3 с пауза між ступенями)
+```
+
+- **Warm-up** (5 VUs, 20 с, у результати не входить): відкриває пули з'єднань до PostgreSQL і Redis, заповнює Redis-кеш і page cache PostgreSQL, прогріває DNS-резолвер HAProxy, keep-alive з'єднання k6 і внутрішні кеші CPython (байткод, інтерновані рядки). Без нього перший ступінь показав би «холодний старт» замість стабільної роботи.
+- **Ступені 10 → 25 → 50 → 100 → 200 VUs** — кожен окремий k6-сценарій (`load_vu0010` …), тож k6 рахує метрики для кожного ступеня окремо (submetrics), а не одне середнє за весь тест.
+- **Think time** 0.1 с ±50% між ітераціями — пауза «користувача». Без неї навіть 10 VUs насичують систему, і ступені втрачають сенс. З нею пропонована інтенсивність ≈ VUs / (think + latency): 200 VUs ≈ до 2 000 запитів/с.
+- **Відкрита модель** (`-e MODEL=open`): ступені задаються не кількістю користувачів, а **цільовим RPS** (50 → 100 → 200 → 400 → 800), незалежно від швидкості відповіді системи (див. Coordinated Omission, 10.9).
+- Усе налаштовується через `-e`: `LEVELS=10,50,100,200,300`, `STAGE_DURATION=60s`, `THINK=0.2`, `WARMUP=30s`.
+
+### 10.5. Метрики та методика аналізу (п. 2.4–2.5)
+
+| Метрика | Звідки | Що показує |
+|---|---|---|
+| **Throughput (RPS)** | `http_reqs` ступеня / тривалість ступеня | скільки запитів система реально обслуговує |
+| **Avg, p50, p95, p99** | `http_req_duration` ступеня (повний час запиту, від відправки до останнього байта) | середнє, медіана, «хвіст» розподілу |
+| **Error Rate** | `http_req_failed`: 5xx, таймаути, обриви з'єднань (очікувані 404 у B не рахуються) | частка невдалих запитів |
+| **Ефективність приросту** | (ΔRPS / RPS) / (ΔVUs / VUs) між сусідніми ступенями | 1.0 — RPS росте пропорційно навантаженню; → 0 — плато |
+| Кеш HIT | заголовок `X-Cache` (ЛР4) | частка відповідей із Redis |
+| БД: транзакцій/с, активних запитів, очікувань на lock, з'єднань | `/api/v1/lab/db-stats` (`pg_stat_database`, `pg_stat_activity`) раз на секунду | наскільки навантажена PostgreSQL |
+| Пул БД max | `engine.pool.checkedout()` інстансу | чи вичерпано пул з'єднань (10 + 10) |
+
+**Правила (зашиті в `report.py`):**
+- **SLO:** p95 ≤ 500 мс і помилки < 1%. **Stable Throughput** — найбільший RPS серед ступенів, що тримають SLO.
+- **Saturation Point** — перший ступінь, де ефективність приросту < 0.5 (RPS росте менш ніж наполовину від приросту навантаження) **і** p95 зріс ≥ 1.5× (з'явилися черги), або порушено SLO. Перша умова — «throughput перестає лінійно зростати», друга — «затримки починають різко зростати».
+- **Primary Bottleneck** визначається за метриками на ступені насичення, у такому порядку перевірок: пул з'єднань зайнятий повністю → **Connection Pool Exhaustion**; з'єднань ≥ 90% `max_connections` → ліміт БД; ≥ 2 запити чекають на lock → **Lock Contention**; ≥ 4 активні запити в БД → **CPU/I-O PostgreSQL**; інакше (кеш відповідає, БД простоює) → **CPU реплік API**. Висновок підтверджується `docker stats` під час прогону (10.8, крок 4).
+
+### 10.6. Результати
+
+<!-- LR5-RESULTS:START -->
+_Результати з'являться тут автоматично після прогонів (10.8) і команди `docker compose run --rm report`: середовище, таблиці по сценаріях і ступенях, графіки Throughput / Latency / Error Rate, Scaling і Caching Impact, картка System Performance Baseline._
+<!-- LR5-RESULTS:END -->
+
+### 10.7. Аналіз: як читати результати
+
+**Середнє vs перцентилі.** Середнє ховає хвіст: 98 запитів по 5 мс і 2 по 2 000 мс дають середнє 45 мс, яке не описує жодного реального користувача. p50 — типовий досвід, p95/p99 — те, що бачить кожен 20-й/100-й запит. Користувач за одну сесію робить десятки запитів (сценарій C — 7 за ітерацію), тому з імовірністю 1 − 0.99⁷ ≈ 7% хоча б один із них буде «з хвоста p99». Хвіст важливіший, ніж здається.
+
+**Чому p99 росте нелінійно, швидше за p50.**
+1. **Теорія черг.** Час відгуку однієї черги ≈ S / (1 − ρ), де S — час обслуговування, ρ — завантаження. При ρ = 0.5 це 2S, при 0.9 — 10S, при 0.95 — 20S. Біля насичення невелике додаткове навантаження різко подовжує черги, і найбільше це видно на запитах, що потрапили в чергу останніми, тобто в хвості.
+2. **Черга HAProxy:** `maxconn 16` на вузол (ЛР3). Понад 16 одночасних запитів чекають у балансувальнику. p50 ще обслуговується одразу, а p99 вже стоїть у черзі.
+3. **Неоднорідні запити:** у міксі A 95% запитів — HIT з кешу (~1 мс), а пошук і MISS ідуть у БД (десятки мс). p99 визначає саме повільна гілка.
+4. **Паузи виконання:** збирач сміття CPython (покоління 2) зупиняє процес на кілька мс, fsync WAL у PostgreSQL на COMMIT, очікування advisory-lock у B і C. Вони рідкісні, тож середнє майже не змінюють, а p99 — помітно (10.9).
+
+**Точка насичення на графіках:** на `lr5-throughput.svg` — точка, після якої лінія RPS стає пологою. На `lr5-latency.svg` у тій самій точці p95/p99 різко йдуть угору (шкала логарифмічна, тож «злам» видно добре). Пунктир «насичення» ставить `report.py` за правилом з 10.5.
+
+**Що очікувати від кожного сценарію (гіпотези, які прогін має підтвердити або спростувати):**
+
+| Сценарій | Очікуване вузьке місце | Чим підтвердити |
+|---|---|---|
+| A (кеш теплий) | **CPU реплік API**: Redis і БД майже не навантажені, кожен Python-процес обмежений 1 CPU | HIT ≈ 95–99%, БД < 1 активного запиту, `docker stats`: `wt-api-*` ≈ 100% CPU |
+| A (кеш вимкнено) | **PostgreSQL**: агрегати сторінки тайтлу на кожен запит (BN-3) | БД активних запитів росте, транзакцій/с у десятки разів більше, `wt-db` ≈ 200% CPU |
+| B | **PostgreSQL / запис**: транзакції з fsync WAL, advisory-lock, потім пул з'єднань | `lock_waits` > 0, ріст активних запитів, пул наближається до 20 |
+| C | найповільніший крок — прогрес і відмітка (COUNT по серіях + транзакція) | таблиця «по кроках» у звіті: `c3_progress`, `c5_watch` мають найбільший p95 |
+
+**Масштабування.** Scalability Efficiency = RPS(N) / (N × RPS(1)). Менше 100% — через спільні ресурси (одна БД, один Redis, один HAProxy) і конкуренцію за CPU хоста (усе на одному ПК). Це закон Амдала: послідовна (спільна) частина обмежує прискорення. Коли наступна репліка перестає додавати RPS, межа вже не в API, а в спільному компоненті — висновок ЛР3 (8.7).
+
+**Кеш.** У режимі «вимкнено» кожне читання — запит у PostgreSQL, і саме БД насичується першою. Холодний кеш відрізняється від теплого лише на першому ступені: кожен ключ промахується один раз, а далі живе TTL 60–600 с. Захист від stampede (ЛР4) не дає сотням VUs одночасно рахувати той самий ключ.
+
+### 10.8. Як запустити (покроково)
+
+```bash
+# 0. Стек з лімітами ресурсів (ліміти в .env, зразок у .env.example)
+docker compose up --build -d
+docker compose ps                                           # усе healthy
+docker compose run --rm tester scripts.lbctl algo leastconn # алгоритм з висновку ЛР3
+docker compose run --rm tester scripts.bulk_viewers         # 200 тис. глядачів тайтлу 1 (з ЛР4), якщо ще не робив
+
+# 1. Базова серія: три сценарії (~3.5 хв кожен)
+docker compose run --rm k6 run scenario-a-read.js
+docker compose run --rm k6 run scenario-b-write.js
+docker compose run --rm k6 run scenario-c-workflow.js
+
+# 2. Caching Impact (сценарій A): кеш вимкнено і холодний кеш (теплий = baseline з кроку 1)
+docker compose run --rm k6 run -e CACHE=off scenario-a-read.js
+docker compose run --rm k6 run -e FLUSH=1 -e WARMUP=0s -e LABEL=cache-cold scenario-a-read.js
+
+# 3. Scaling Impact (сценарій A): 1 і 2 інстанси (3 = baseline)
+docker compose run --rm tester scripts.lbctl disable api-2
+docker compose run --rm tester scripts.lbctl disable api-3
+docker compose run --rm k6 run -e LABEL=scale-1 scenario-a-read.js
+docker compose run --rm tester scripts.lbctl enable api-2
+docker compose run --rm k6 run -e LABEL=scale-2 scenario-a-read.js
+docker compose run --rm tester scripts.lbctl enable api-3
+
+# 4. (Під час будь-якого прогону, в іншому терміналі) — хто впирається в CPU
+docker stats wt-lb wt-api-1 wt-api-2 wt-api-3 wt-db wt-cache wt-redis
+
+# 5. (Додатково) відкрита модель — Coordinated Omission
+docker compose run --rm k6 run -e MODEL=open -e LABEL=open scenario-a-read.js
+
+# 6. Звіт: таблиці й графіки → README (розділ 10.6), load-tests/REPORT.md, docs/lr5-*.svg
+docker compose run --rm report
+```
+
+Кожен прогін друкує таблицю по ступенях одразу в консоль і зберігає `load-tests/results/<сценарій>-<мітка>.json`. Повторний прогін з тією самою міткою перезаписує результат.
+
+### 10.9. Теоретичні питання
+
+**Saturation Point (точка насичення).** Рівень навантаження, після якого система не може обслуговувати більше запитів за секунду: пропускна здатність виходить на плато, а все додаткове навантаження йде в черги — у затримку, а згодом і в помилки (таймаути, `503` з черги HAProxy). До цієї точки ресурси мають запас, і RPS росте майже лінійно з навантаженням. Після неї система працює на 100% якогось ресурсу (CPU, з'єднання, диск, блокування), і цей ресурс — **первинне вузьке місце**. За законом Літтла (L = λ · W, кількість запитів у системі = пропускна здатність × час відгуку) при сталому λ кожен новий одночасний користувач лише збільшує W. Саме тому в закритій моделі за точкою насичення затримка росте пропорційно до VUs.
+
+**Coordinated Omission («координаційна омана»).** Помилка вимірювання в **закритій моделі** (фіксовані VUs, наступний запит лише після відповіді на попередній). Коли система «зависає» на 2 с, VU весь цей час чекає й не надсилає запитів, які реальні користувачі надіслали б. Генератор узгоджується (coordinates) з повільною системою і «пропускає» (omits) саме ті вимірювання, що мали б погану затримку. Результат: p99 занижений, а RPS падає, ніби навантаження впало саме. У реальності ж користувачі не чекають один одного — нові запити приходять з тією самою інтенсивністю.
+- *Як уникнути:* **відкрита модель** (`MODEL=open`, executor `constant-arrival-rate`). k6 запускає ітерації за розкладом незалежно від відповідей. Якщо система не встигає, зростає затримка і кількість одночасних VUs, а коли k6 вичерпує `maxVUs`, він рахує **`dropped_iterations`** — явний сигнал перевантаження замість тихого заниження.
+- *У нашій методиці:* закрита модель потрібна для ступенів VUs (вимога завдання), тому вимірювання за точкою насичення частково страждають від coordinated omission. Відкрита модель (крок 5) дає справжню картину хвоста при заданому RPS.
+
+**Вплив Garbage Collection і JIT на перцентилі.**
+- **GC** — паузи на прибирання пам'яті. У CPython основний механізм — підрахунок посилань (без пауз), але циклічний збирач поколінь періодично зупиняє інтерпретатор на мілісекунди (покоління 2 — довше, пропорційно кількості об'єктів). Паузи рідкісні, тож середнє й p50 майже не змінюються, а запити, що потрапили на паузу, опиняються в p99. У JVM- і .NET-системах stop-the-world паузи можуть сягати сотень мс. Генератор k6 (Go) теж має GC, тому генератор потрібен з запасом CPU — інакше його паузи виглядатимуть як затримки системи.
+- **JIT** — компіляція «гарячого» коду під час роботи. Перші тисячі запитів виконуються повільніше, доки JIT не оптимізує код (JVM, V8, PyPy). У CPython 3.13 експериментальний JIT вимкнено за замовчуванням, але схожий ефект «розігріву» дають кеші: байткод, пули з'єднань, page cache і JIT-компіляція важких запитів у PostgreSQL (`jit = on`). **Саме тому перед вимірюванням іде warm-up.** Без нього перший ступінь показав би завищені p95/p99 через ініціалізацію, а не через навантаження.
+
+### 10.10. Сценарій демонстрації на захисті
+
+```bash
+# 1. Запуск у реальному часі (скорочено: ступені по 15 с) — таблиця з'являється наприкінці
+docker compose run --rm k6 run -e STAGE_DURATION=15s -e LABEL=demo scenario-c-workflow.js
+#    паралельно: docker stats … (хто впирається в CPU) і http://localhost:8404 (черги HAProxy)
+
+# 2. Аналіз: відкрий docs/lr5-throughput.svg і docs/lr5-latency.svg — плато RPS і злам p95/p99 у точці насичення
+
+# 3. Порівняльні режими: розділ 10.6 — таблиці Scaling Impact (1/2/3 інстанси) і Caching Impact (off/cold/warm)
+
+# 4. Теорія: розділ 10.9
+```
+
+## 11. ЛР6: Реплікація баз даних та Read/Write Separation
+
+**Мета:** зняти навантаження читання з єдиного вузла PostgreSQL (вузьке місце ЛР5 при вимкненому кеші). Для цього додано **репліку**, читання розділено із записом за рівнем консистентності, оброблено **replication lag** (Read-Your-Writes) і відмови вузлів БД (Primary Fallback, Read-Only Mode).
+
+**Коротко, що зроблено:**
+- топологія **Primary → Replica**: потокова (streaming) асинхронна реплікація WAL, окремий користувач `replicator`, фізичний слот `replica_1`, автоматичне клонування репліки при першому старті ([`docker/postgres/`](docker/postgres/));
+- модуль [`app/db_routing.py`](app/db_routing.py): **два пули з'єднань** (primary і replica) і вибір вузла для кожного ендпоінта за класом консистентності; заголовки відповіді `X-DB-Node` і `X-DB-Route` показують, куди пішов запит;
+- **Read-Your-Writes через перевірку LSN**: після запису позиція WAL користувача зберігається в Redis, а репліка обслуговує його читання лише тоді, коли вже відтворила цей запис;
+- **відмови:** репліка впала → читання на primary; primary впав → **режим лише для читання** (записи `503 read_only_mode`, eventual-читання з репліки); `/health` показує стан обох вузлів;
+- [`scripts/replication_demo.py`](scripts/replication_demo.py) демонструє реплікацію, lag, stale read, маршрутизацію і відмови; k6 (ЛР5) знімає навантаження окремо на primary і репліці, а звіт порівнює **Single Primary vs Primary + Replica** (11.8).
+
+### 11.1. Топологія Primary / Replica (п. 2.1)
+
+| Вузол | Контейнер | Роль | Ключові параметри |
+|---|---|---|---|
+| **Primary** | `wt-db` | усі записи + strong-читання | `wal_level=replica`, `max_wal_senders=10`, `max_replication_slots=10`, `max_slot_wal_keep_size=1GB`, `hba_file` з дозволом `replication` |
+| **Replica** (hot standby) | `wt-db-replica` | read-only читання | `hot_standby=on`, `hot_standby_feedback=on`, `primary_conninfo`, `primary_slot_name=replica_1`, файл `standby.signal` |
+
+Як це працює:
+1. **WAL (Write-Ahead Log)** — журнал змін, у який primary записує *кожну* зміну ще до зміни самих даних. Репліка отримує той самий журнал і відтворює його, тому стає байт-у-байт копією primary.
+2. **Користувач реплікації** `replicator` (`LOGIN REPLICATION`) має право лише читати потік WAL, а не таблиці. Доступ відкриває рядок у [`docker/postgres/pg_hba.conf`](docker/postgres/pg_hba.conf): `host replication replicator all scram-sha-256`.
+3. **Слот реплікації** `replica_1` — primary пам'ятає, до якого місця репліка отримала журнал, і не видаляє WAL, поки вона його не забере. Тому після `docker stop wt-db-replica` і `start` репліка доганяє primary, а не клонується наново. `max_slot_wal_keep_size=1GB` захищає диск primary, якщо репліка «зникла» назавжди.
+4. **Перший старт репліки** ([`replica-entrypoint.sh`](docker/postgres/replica-entrypoint.sh)): чекає на primary → ідемпотентно створює користувача й слот → `pg_basebackup -X stream` (повна копія даних) → прописує `primary_conninfo` і `standby.signal`. Повторні старти пропускають клонування.
+5. **`hot_standby_feedback=on`**: репліка повідомляє primary, які рядки ще читають її запити. Без цього VACUUM на primary міг би видалити ці рядки й аварійно перервати довгий звіт на репліці («canceling statement due to conflict with recovery»).
+
+Перевірка: `docker compose run --rm tester scripts.replication_demo --only topology` — `pg_stat_replication` на primary (`state=streaming`, `sync_state=async`, LSN-и, відставання) і `pg_is_in_recovery()=true`, `transaction_read_only=on` на репліці. Спроба `INSERT` напряму в репліку → `cannot execute INSERT in a read-only transaction`.
+
+### 11.2. Read/Write Separation у коді (п. 2.2)
+
+[`app/database.py`](app/database.py) створює два async-engine: `engine` (primary, `DATABASE_URL`) і `replica_engine` (`REPLICA_URL`). Обидва мають `connect_timeout` 2 с, щоб упалий вузол не тримав запит. [`app/db_routing.py`](app/db_routing.py) надає FastAPI-залежності: кожен ендпоінт **оголошує, яка консистентність йому потрібна**, а не який вузол — вузол обирає маршрутизатор.
+
+```python
+# app/routers/me.py — кожен ендпоінт оголошує потрібну консистентність, а не вузол
+@router.put("/titles/{title_id}", ...)
+async def upsert_my_title(title_id: int, data: UserTitleUpsert, auth: Auth, db: MeWriteSession, ...):
+    ...   # WRITE → лише primary; після COMMIT запам'ятовується LSN користувача
+
+@router.get("/titles", ...)
+async def my_titles(..., db: ReadYourWritesSession):
+    ...   # репліка, якщо вона вже відтворила мій останній запис; інакше primary
+```
+
+```python
+# app/db_routing.py — порядок вузлів для кожного класу
+def _plan(consistency):
+    if consistency in (Consistency.WRITE, Consistency.STRONG):
+        return [("primary", consistency.value)]
+    if consistency is Consistency.PRIMARY_PREFERRED:
+        return [("primary", "primary-preferred"), ("replica", "primary-down:read-only")]
+    # EVENTUAL і READ_YOUR_WRITES: спершу репліка, потім primary (Primary Fallback)
+    return [("replica", consistency.value), ("primary", "replica-down:fallback")]
+```
+
+`open_session()` іде по плану. Для кожного вузла він одразу бере з'єднання (`eager`): якщо вузол не відповідає, спрацьовує **circuit breaker** цього вузла (`NodeBreaker`, 5 с не пробуємо), і запит прозоро переходить на наступний вузол ще до виконання SQL. Якщо `READ_FROM_REPLICA=false` або `REPLICA_URL` не задано, усе йде на primary (`X-DB-Route: single-primary`) — так знімається порівняльна топологія.
+
+```bash
+curl -si http://localhost:8000/api/v1/trending | grep -i x-db       # X-DB-Node: replica   X-DB-Route: eventual
+curl -si -X POST http://localhost:8000/api/v1/auth/login -H "Content-Type: application/json" \
+     -d '{"username":"alex","password":"watchtrack"}' | grep -i x-db   # X-DB-Node: primary   X-DB-Route: strong
+```
+
+### 11.3. Класифікація запитів: Eventual vs Strict
+
+| Клас | Ендпоінти | Вузол (→ запасний) | Чому так |
+|---|---|---|---|
+| **WRITE** | усі `POST`/`PUT`/`PATCH`/`DELETE` | primary (→ `503 read_only_mode`) | писати можна лише в primary; репліка read-only |
+| **STRONG** (strict) | `POST /auth/login`, `GET /auth/me` | primary (→ `503`) | хеш пароля і користувач щойно після реєстрації мають бути точними; застарілі дані тут = помилка безпеки |
+| **READ_YOUR_WRITES** | `GET /me/titles`, `/me/titles/{id}/progress`, `/me/stats` | replica, якщо вона вже має останній запис користувача, інакше primary | користувач щойно поставив оцінку і **мусить** її побачити; чужі зміни можуть запізнитися |
+| **EVENTUAL** | `GET /users/{id}`, `/users/{id}/stats`, `/users/{id}/titles…`, `/trending` | replica (→ primary) | публічні профілі, аналітика, тренди: відставання на соті мілісекунд непомітне |
+| **PRIMARY_PREFERRED** | каталог `GET /titles`, `/titles/{id}`, `/titles/{id}/seasons/{n}` (заповнення кешу ЛР4) | primary (→ replica) | див. нижче |
+
+**Чому каталог через кеш читає з primary.** Після зміни тайтлу ЛР4 видаляє ключ кешу (`COMMIT → DEL`). Перший наступний запит — MISS, і він заповнює кеш. Якби цей MISS прочитав з репліки, що ще не відтворила зміну, у кеш потрапила б **стара версія на весь TTL** (до 10 хв) — замість 100 мс lag ми отримали б 10 хв неактуальних даних. Тому заповнення кешу йде з primary. Навантаження від цього мале: при теплому кеші до БД доходить лише частка запитів. З `X-Cache-Bypass: 1` або коли кеш недоступний, каталог читається як EVENTUAL — з репліки, бо в кеш нічого не записується.
+
+### 11.4. Replication Lag і Stale Read (п. 2.3)
+
+Реплікація **асинхронна**: primary підтверджує `COMMIT`, не чекаючи репліку. У нормі відставання — одиниці мілісекунд (у демо: запис з'являється на репліці через ~5 мс). Щоб показати ефект стабільно, `PUT /api/v1/lab/replication/delay?ms=3000` штучно затримує застосування WAL на репліці (`recovery_min_apply_delay` через `ALTER SYSTEM` + `pg_reload_conf()`, без перезапуску).
+
+```bash
+docker compose run --rm tester scripts.replication_demo --only stale
+```
+
+| Крок | Запит | Вузол | Результат |
+|---|---|---|---|
+| 1 | `PUT /me/titles/2` rating 5 → 10 (maria) | primary · `write` | записано; LSN запису → Redis |
+| 2 | `GET /users/2/titles` (публічний, eventual) | replica · `eventual` | **stale read: rating 5** |
+| 3 | `GET /me/titles` (сама maria) | primary · `read-your-writes:replica-behind-40B` | **rating 10** — репліка відстає, читання пішло на primary |
+| 4 | через 3.6 с: `GET /users/2/titles` | replica · `eventual` | 10 — репліка наздогнала |
+| 5 | через 3.6 с: `GET /me/titles` | replica · `read-your-writes:replica-caught-up` | знову з репліки |
+
+Lag видно в `GET /api/v1/lab/replication` (LSN primary, `replay_lag`, байти відставання) і в `/lab/db-stats` (`replication_lag_ms`), який k6 опитує під час навантажувальних тестів.
+
+### 11.5. Read-After-Write Consistency: перевірка LSN (п. 2.4)
+
+Завдання пропонує три стратегії. Обрано **LSN verification**, бо вона точна: репліка використовується одразу, щойно вона справді має запис, а не «через N секунд про всяк випадок».
+
+| Стратегія | Як | Де в нас |
+|---|---|---|
+| Explicit Primary | ендпоінт завжди читає з primary | `STRONG`: `/auth/*` |
+| Sticky Routing | N секунд після запису всі читання користувача йдуть на primary | не обрано: або зайві читання на primary, або stale, якщо lag > N |
+| **LSN verification** | читання з репліки лише якщо `replay_lsn(replica) ≥ LSN останнього запису користувача` | `READ_YOUR_WRITES`: `/me/*` |
+
+Механізм:
+1. Запит класу WRITE відкриває сесію на primary; подія SQLAlchemy `after_commit` позначає, що запис відбувся.
+2. Middleware після відповіді бере `pg_current_wal_lsn()` primary і записує його в Redis: `rw:lsn:user:<id>` з TTL 30 с (`READ_YOUR_WRITES_TTL_SECONDS`). LSN — позиція в журналі WAL, тобто «номер версії» бази. Маркер у Redis, а не в пам'яті процесу, тому працює між інстансами (stateless, ЛР2): записав через api-1, читаєш через api-3.
+3. Читання класу READ_YOUR_WRITES: немає маркера → репліка; є маркер → `SELECT pg_last_wal_replay_lsn()` на репліці. Якщо репліка вже відтворила цю позицію — читаємо з неї (`replica-caught-up`), якщо ні — з primary (`replica-behind-<N>B`).
+4. Через 30 с маркер зникає: за цей час асинхронна репліка гарантовано наздоганяє.
+
+Ціна — один дешевий запит до Redis і один до репліки для користувача, який нещодавно писав. Інші користувачі не платять нічого.
+
+### 11.6. Сценарії відмов (п. 2.5)
+
+| Відмова | Як виявляється | Поведінка | `/health` |
+|---|---|---|---|
+| **Replica впала** | помилка з'єднання (timeout 2 с) → breaker репліки; HAProxy щосекунди викликає `/health`, тому інстанси дізнаються за ~1 с | **Primary Fallback**: усі читання на primary (`X-DB-Route: replica-down:fallback`), записи працюють | `200 degraded` |
+| **Primary впав** | те саме для primary | **Read-Only Mode**: записи → `503 read_only_mode` + `Retry-After: 5`; eventual-читання і каталог — з репліки (і з кешу ЛР4); `/auth/login` → `503` (strong); `/me/*` — з репліки, якщо вона має останній запис користувача | `200 read-only` |
+| Обидва вузли | | `503 database_unavailable` | `503 down` → HAProxy знімає вузол |
+| Вузол повернувся | breaker пропускає пробний запит через 5 с або `/health` бачить вузол раніше | автоматичне відновлення без перезапуску API | `200 ok` |
+
+`/health` повертає 200, поки працює **хоча б один** вузол БД. Інстанс у режимі read-only все ще корисний, тож HAProxy не повинен його знімати.
+
+**Чому primary не підміняється репліком автоматично (failover).** Автоматичне підвищення репліки без арбітра на 2 вузлах — прямий шлях до **split-brain** (11.10). Тому система свідомо обирає **консистентність для записів**: краще відмовити в записі на час аварії, ніж отримати дві «головні» бази з різними даними. Ручне підвищення: `docker compose exec db-replica pg_ctl promote` (після цього стару primary потрібно пересинхронізувати з нової). Автоматичний failover — Patroni + etcd (Raft), 3+ вузли.
+
+```bash
+docker stop wt-db-replica
+docker compose run --rm tester scripts.replication_demo --only replica-down
+docker start wt-db-replica
+
+docker stop wt-db
+docker compose run --rm tester scripts.replication_demo --only primary-down
+docker start wt-db
+```
+
+### 11.7. Оновлена архітектура (п. 2.7)
+
+```mermaid
+flowchart TB
+    client(["👤 Клієнт"])
+    lb["<b>HAProxy 2.8</b> :8000<br/>health check /health щосекунди"]
+
+    subgraph pool ["Upstream-пул (stateless)"]
+        direction LR
+        a1["api-1"] ~~~ a2["api-2"] ~~~ a3["api-3"]
+    end
+
+    subgraph router ["db_routing у кожному інстансі"]
+        direction LR
+        w["WRITE · STRONG"] ~~~ ryw["READ_YOUR_WRITES<br/>звірка LSN"] ~~~ ev["EVENTUAL"] ~~~ pp["PRIMARY_PREFERRED<br/>(заповнення кешу)"]
+    end
+
+    cache[("<b>wt-cache</b><br/>Redis · Cache-Aside (ЛР4)")]
+    redis[("<b>wt-redis</b><br/>сесії · rw:lsn:user:&lt;id&gt; (ЛР6)")]
+    primary[("<b>PRIMARY wt-db</b><br/>PostgreSQL 16 · read-write<br/>wal_level=replica")]
+    replica[("<b>REPLICA wt-db-replica</b><br/>hot standby · read-only")]
+
+    client --> lb --> pool --> router
+    w -- "INSERT / UPDATE / DELETE, login" --> primary
+    pp -- "MISS кешу" --> primary
+    ryw -- "репліка відстає" --> primary
+    ryw -- "репліка має мій запис" --> replica
+    ev -- "SELECT" --> replica
+    ev -. "Primary Fallback" .-> primary
+    pp -. "primary down: read-only" .-> replica
+    primary == "потокова реплікація WAL (async)<br/>слот replica_1 · користувач replicator" ==> replica
+    pool -- "сесії, маркер LSN" --> redis
+    pool -- "GET / SET / DEL" --> cache
+```
+
+Суцільні стрілки — нормальна робота, пунктирні — шляхи під час відмови вузла, подвійна — потік WAL.
+
+### 11.8. Порівняння продуктивності: Single Primary vs Primary + Replica (п. 2.6)
+
+Ті самі k6-сценарії ЛР5, та сама серія ступенів (10 → 200 VUs), різниця лише в топології. Сценарій A запускається **без кешу** (`CACHE=off`), інакше читання не доходять до БД і порівнювати нема що. Сценарій C — змішаний (запис + читання) з кешем. Монітор k6 тепер щосекунди знімає окремо транзакції на primary і на репліці та lag реплікації.
+
+```bash
+# 0. Стек з реплікою (ЛР6, значення за замовчуванням)
+docker compose up --build -d
+docker compose ps                                  # db, db-replica, api-1..3: healthy
+
+# 1. Primary + Replica
+docker compose run --rm k6 run -e CACHE=off -e LABEL=rw-replica scenario-a-read.js
+docker compose run --rm k6 run -e LABEL=rw-replica scenario-c-workflow.js
+
+# 2. Single Primary: у .env постав READ_FROM_REPLICA=false і перестворити API
+docker compose up -d api-1 api-2 api-3
+docker compose run --rm k6 run -e CACHE=off -e LABEL=rw-single scenario-a-read.js
+docker compose run --rm k6 run -e LABEL=rw-single scenario-c-workflow.js
+
+# 3. Повернути READ_FROM_REPLICA=true у .env, docker compose up -d api-1 api-2 api-3
+
+# 4. Звіт: таблиці + docs/lr6-read-scaling-*.svg → нижче (11.8) і в load-tests/REPORT.md
+docker compose run --rm report
+```
+
+Що дивитися в таблиці: **Stable Throughput** і точку насичення (росте, якщо вузьким місцем були читання на БД), p95/p99 на високих ступенях, **транзакції primary** (мають помітно впасти: читання пішли на репліку) і **lag реплікації** під навантаженням.
+
+Як інтерпретувати результат чесно: обидва контейнери БД працюють на одному ноутбуці й ділять його CPU (ліміти `DB_CPUS` і `REPLICA_CPUS`). Якщо в ЛР5 вузьким місцем були інстанси API, а не PostgreSQL, RPS майже не зміниться — зате primary отримає запас для записів. Це теж результат, і його треба пояснити, а не приховувати.
+
+<!-- LR6-RESULTS:START -->
+_Ще немає пари прогонів `rw-single` / `rw-replica`. Порядок — вище, потім `docker compose run --rm report`._
+<!-- LR6-RESULTS:END -->
+
+### 11.9. Експеримент: синхронна реплікація
+
+```bash
+# .env: PG_SYNCHRONOUS_STANDBY_NAMES=replica_1   →   docker compose up -d db
+docker compose run --rm tester scripts.replication_demo --only topology     # sync_state=sync
+docker stop wt-db-replica   # тепер будь-який запис ЧЕКАЄ на репліку: COMMIT зависає — ціна RPO=0
+docker start wt-db-replica  # записи продовжуються
+# Повернути: PG_SYNCHRONOUS_STANDBY_NAMES= (порожньо) → docker compose up -d db
+```
+
+Це наочно показує компроміс CAP/PACELC: синхронний режим не втрачає підтверджених записів, але доступність записів тепер залежить від репліки.
+
+### 11.10. Теоретичні питання
+
+**Синхронна, асинхронна і напівсинхронна реплікація.**
+
+| Режим | Коли primary відповідає «COMMIT OK» | Плюси | Мінуси |
+|---|---|---|---|
+| **Асинхронна** (у нас) | щойно WAL записано на диск primary | мінімальна затримка запису; primary не залежить від репліки | **replication lag** → stale reads; при аварії primary втрачаються останні транзакції (RPO > 0) |
+| **Синхронна** | коли репліка підтвердила отримання (`synchronous_commit=on`) або навіть застосування (`remote_apply`) | жодної втрати підтвердженого запису (RPO = 0); з `remote_apply` читання з репліки не застарілі | + мережевий RTT до кожного COMMIT; якщо репліка недоступна — **записи блокуються** (11.9) |
+| **Напівсинхронна** | коли *хоча б одна* репліка *отримала* подію (ще не застосувала); після таймауту — перехід в асинхронний режим (MySQL semi-sync) | компроміс: дані є щонайменше на двох вузлах, а запис не зависає назавжди | під час таймауту гарантія зникає; у PostgreSQL аналоги — `synchronous_commit=remote_write` і кворум `ANY 1 (r1, r2)` |
+
+**Split-Brain.** Ситуація, коли **два вузли одночасно вважають себе primary** і обидва приймають записи. Найчастіше це мережевий розрив: репліка не бачить primary, її підвищують, а стара primary жива й далі обслуговує частину клієнтів. Дані розходяться, і злити їх без втрат зазвичай неможливо. Як запобігають:
+- **кворум / консенсус**: primary — лише той, кого підтримує більшість вузлів (тому потрібно 3+ вузли або witness);
+- **fencing / STONITH** («Shoot The Other Node In The Head»): перед підвищенням нової primary стару примусово ізолюють (вимикають, відрізають від мережі чи сховища);
+- **lease (оренда лідерства)**: primary працює, лише поки продовжує оренду в арбітрі (etcd/Consul);
+- **у нашій системі** split-brain неможливий за побудовою: репліка ніколи не підвищується автоматично, а при втраті primary система переходить у read-only. Ціна — ручний failover і довший RTO.
+
+**CAP-теорема.** У розподіленій системі при **мережевому розриві (P)** доводиться обирати між **консистентністю (C)** — кожне читання бачить останній запис або отримує помилку — і **доступністю (A)** — кожен запит отримує не-помилкову відповідь. Без розриву можна мати обидві. У нас вибір зроблено **для кожної операції окремо**:
+- записи і `STRONG`-читання — **CP**: немає primary → `503`, але ніколи не неправильні дані;
+- `EVENTUAL`-читання — **AP**: при розриві з primary репліка відповідає, хоч і, можливо, застарілими даними.
+
+**PACELC.** Розширення CAP: **if P** — обираємо **A або C**; **Else** (мережа в нормі) — обираємо **Latency або Consistency**. Навіть без аварій синхронна реплікація додає затримку, а асинхронна — неконсистентність. Наша система:
+- `EVENTUAL` — **PA/EL**: доступність при розриві, низька затримка і стале читання в нормі;
+- `WRITE`/`STRONG` — **PC/EC**: лише primary;
+- `READ_YOUR_WRITES` — посередині: консистентно для автора, eventual для решти; трохи затримки (перевірка LSN) лише після власних записів.
+
+**Raft і консенсус.** Raft — алгоритм, за яким кілька вузлів погоджуються щодо одного журналу операцій навіть при відмові частини з них.
+- **Обрання лідера:** час поділено на **терміни (terms)**. Фоловер, який не чує heartbeat лідера протягом випадкового таймауту, стає кандидатом, збільшує term і просить голоси. Лідером стає той, хто отримав **більшість** (кожен вузол голосує раз за term і лише за кандидата з не менш актуальним журналом).
+- **Реплікація журналу:** клієнт пише лише лідеру; лідер додає запис і розсилає `AppendEntries`; запис вважається **закоміченим**, коли його зберегла більшість.
+- **Безпека:** дві різні більшості завжди перетинаються, тому двох лідерів в одному term не буває (немає split-brain), а закомічений запис не губиться.
+- **Відмовостійкість:** `2f + 1` вузлів витримують відмову `f` (3 вузли → 1, 5 → 2). Тому 2 вузли без арбітра не можуть безпечно обрати лідера.
+- **Де використовується:** etcd і Consul (на них Patroni зберігає «хто primary» для PostgreSQL), CockroachDB, TiKV, Kafka KRaft. Сам PostgreSQL Raft не використовує: його реплікація — однонаправлений потік WAL від одного primary, тому автоматичний failover дає зовнішній менеджер.
+
+### 11.11. Сценарій демонстрації на захисті
+
+```bash
+# 0. Стек: docker compose up --build -d ; docker compose ps  → db і db-replica healthy
+
+# 1. Топологія + реплікація + stale read + RYW + маршрутизація (усе одразу, ~10 с)
+docker compose run --rm tester scripts.replication_demo
+
+# 2. Маршрутизація наживо: заголовки X-DB-Node / X-DB-Route
+curl -si http://localhost:8000/api/v1/trending | grep -i x-db
+curl -si http://localhost:8000/api/v1/users/1/titles | grep -i x-db
+
+# 3. Відмова репліки → Primary Fallback
+docker stop wt-db-replica
+docker compose run --rm tester scripts.replication_demo --only replica-down
+docker start wt-db-replica
+
+# 4. Відмова primary → Read-Only Mode
+docker stop wt-db
+docker compose run --rm tester scripts.replication_demo --only primary-down
+docker start wt-db
+
+# 5. Порівняння продуктивності: таблиці й графіки в 11.8 (docs/lr6-read-scaling-*.svg)
+# 6. Теорія: 11.10
+```
+
+---
+
+## 12. Структура репозиторію
 
 ```
 Watchtrack/
 ├── app/
 │   ├── main.py              # FastAPI-застосунок, middleware (X-Instance-ID), підключення роутерів
 │   ├── config.py            # незмінні налаштування зі змінних середовища (INSTANCE_ID, REDIS_URL, TTL…)
-│   ├── database.py          # async engine, пул з'єднань PostgreSQL
+│   ├── database.py          # async engine'и: primary і replica (ЛР6), пули з'єднань
+│   ├── db_routing.py        # Read/Write Separation: класи консистентності, LSN (RYW), fallback (ЛР6)
 │   ├── redis_client.py      # клієнт Redis (ЛР2)
+│   ├── cache.py             # розподілений кеш: Cache-Aside, ключі, TTL, інвалідація, fallback (ЛР4)
 │   ├── security.py          # scrypt-хеш паролів, токени сесій (ЛР2)
 │   ├── models.py            # ORM-моделі (6 сутностей)
 │   ├── schemas.py           # Pydantic-схеми: валідація і відповіді
@@ -1183,7 +1999,7 @@ Watchtrack/
 │   │   ├── auth.py          #   /auth/login, /auth/logout, /auth/me (ЛР2)
 │   │   ├── me.py            #   /me/* — трекінг через сесію (ЛР2)
 │   │   ├── health.py        #   /health (readiness), /health/live (liveness)
-│   │   ├── lab.py           #   синтетичне навантаження для експериментів (ЛР3)
+│   │   ├── lab.py           #   синтетичне навантаження (ЛР3), кеш (ЛР4), метрики БД (ЛР5), реплікація (ЛР6)
 │   │   ├── users.py
 │   │   ├── titles.py        #   каталог і тренди
 │   │   └── tracking.py      #   /users/{id}/* (ЛР1)
@@ -1191,8 +2007,8 @@ Watchtrack/
 │       ├── auth.py          #   вхід і ліміт невдалих спроб (ЛР2)
 │       ├── sessions.py      #   сховище сесій у Redis (ЛР2)
 │       ├── users.py
-│       ├── titles.py
-│       ├── tracking.py
+│       ├── titles.py        #   каталог + кешовані читання й інвалідація (ЛР4)
+│       ├── tracking.py      #   трекінг + інвалідація сторінки тайтлу (ЛР4)
 │       └── stats.py         #   статистика, тренди + кеш у Redis
 ├── alembic/versions/        # 0001 — схема, 0002 — password_hash (ЛР2)
 ├── scripts/
@@ -1203,16 +2019,21 @@ Watchtrack/
 │   ├── httpclient.py        # HTTP-клієнт для скриптів (stdlib)
 │   ├── loadtest.py          # навантажувальний тест: RPS, p50–p99, розподіл по інстансах (ЛР3)
 │   ├── lbctl.py             # керування HAProxy через Runtime API (ЛР3)
-│   └── lb_experiments.py    # експерименти з алгоритмами й масштабуванням → таблиці (ЛР3)
+│   ├── lb_experiments.py    # експерименти з алгоритмами й масштабуванням → таблиці (ЛР3)
+│   ├── cache_demo.py        # демонстрація кешу: HIT/MISS, Cold vs Hot, інвалідація, fallback (ЛР4)
+│   ├── bulk_viewers.py      # 200 тис. синтетичних глядачів для вимірювань (ЛР4)
+│   └── replication_demo.py  # реплікація, lag, stale read vs RYW, маршрутизація, відмови (ЛР6)
+├── load-tests/              # ЛР5: k6-сценарії A/B/C, lib/common.js, report.py, results/*.json, REPORT.md
 ├── docker/
 │   ├── entrypoint.sh        # режими migrate / api
-│   └── haproxy/             # балансувальник: Dockerfile, haproxy.cfg, algo.map (ЛР3)
+│   ├── haproxy/             # балансувальник: Dockerfile, haproxy.cfg, algo.map (ЛР3)
+│   └── postgres/            # pg_hba.conf і replica-entrypoint.sh — реплікація (ЛР6)
 ├── docs/
-│   ├── *.png                # архітектурні схеми для звіту
+│   ├── *.png, lr5-*.svg     # архітектурні схеми (lr4-*.png — ЛР4), графіки навантажувальних тестів (ЛР5, lr6-* — ЛР6)
 │   └── postman/             # Postman-колекція ЛР2
 ├── Dockerfile
-├── docker-compose.yml       # db, redis, migrate, api-1..3 (+api-4), lb (HAProxy), tester
-├── docker-compose.debug.yml # прямі порти реплік, БД і Redis — лише для розробки
+├── docker-compose.yml       # db + db-replica (ЛР6), redis, cache (ЛР4), migrate, api-1..3 (+api-4), lb, tester, k6 і report (ЛР5); ліміти CPU/RAM
+├── docker-compose.debug.yml # прямі порти реплік, БД, Redis і кешу — лише для розробки
 ├── .env.example
 ├── requirements.txt / requirements-dev.txt
 └── pyproject.toml           # конфігурація ruff (стиль коду)
@@ -1220,7 +2041,7 @@ Watchtrack/
 
 ---
 
-## 10. Розподіл відповідальності (RACI)
+## 13. Розподіл відповідальності (RACI)
 
 Проєкт виконується одноосібно: R — Responsible (виконує), A — Accountable (відповідає за результат).
 
@@ -1242,3 +2063,12 @@ Watchtrack/
 | **ЛР3:** балансувальник, алгоритми, health check'и | `docker/haproxy/`, `app/routers/health.py` | R, A |
 | **ЛР3:** інкапсуляція мереж, пул реплік | `docker-compose.yml`, `docker-compose.debug.yml` | R, A |
 | **ЛР3:** експерименти та аналіз | `scripts/loadtest.py`, `scripts/lbctl.py`, `scripts/lb_experiments.py`, `app/routers/lab.py`, розділ 8 | R, A |
+| **ЛР4:** шар кешу, ключі, TTL, fallback | `app/cache.py`, `app/config.py`, `docker-compose.yml` (`cache`) | R, A |
+| **ЛР4:** кешовані читання та інвалідація | `app/services/titles.py`, `tracking.py`, `stats.py`, `app/routers/titles.py` | R, A |
+| **ЛР4:** вимірювання та демонстрація | `scripts/cache_demo.py`, `scripts/bulk_viewers.py`, розділ 9 | R, A |
+| **ЛР5:** сценарії навантаження (k6) | `load-tests/scenario-*.js`, `load-tests/lib/common.js` | R, A |
+| **ЛР5:** контур тестування, ліміти ресурсів | `docker-compose.yml`, `.env.example`, `app/routers/lab.py` (`/lab/env`, `/lab/db-stats`) | R, A |
+| **ЛР5:** аналіз, звіт, Performance Baseline | `load-tests/report.py`, `load-tests/REPORT.md`, розділ 10 | R, A |
+| **ЛР6:** топологія Primary/Replica, WAL streaming | `docker-compose.yml`, `docker/postgres/` | R, A |
+| **ЛР6:** Read/Write Separation, RYW (LSN), fallback, read-only | `app/db_routing.py`, `app/database.py`, `app/routers/*`, `app/routers/health.py` | R, A |
+| **ЛР6:** демонстрація, порівняння топологій, звіт | `scripts/replication_demo.py`, `app/routers/lab.py`, `load-tests/report.py`, розділ 11 | R, A |

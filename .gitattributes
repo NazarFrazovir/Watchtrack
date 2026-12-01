@@ -1,3 +1,5 @@
 * text=auto
 # Shell-скрипти завжди з LF, інакше контейнер не запуститься після клонування на Windows.
 *.sh text eol=lf
+# Конфіги PostgreSQL (pg_hba.conf) теж з LF — монтуються в контейнер як є.
+*.conf text eol=lf

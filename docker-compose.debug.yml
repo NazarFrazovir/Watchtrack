@@ -1,6 +1,6 @@
 # Режим розробки/налагодження: прямий доступ до реплік, БД і Redis з хоста.
 # НЕ для «продакшн»-розгортання: порушує інкапсуляцію ЛР3. Потрібен для ЛР2-демо
-# через Postman (прямі звернення до api-1/api-2) і для DBeaver/redis-cli.
+# через Postman (прямі звернення до api-1/api-2) і для DBeaver/redis-cli (ЛР4: і до кешу, ЛР6: і до репліки).
 #
 #   docker compose -f docker-compose.yml -f docker-compose.debug.yml up -d
 services:
@@ -16,6 +16,12 @@ services:
   db:
     ports: ["${DB_PORT:-5433}:5432"]
     networks: [backend, edge]
+  db-replica:
+    ports: ["${DB_REPLICA_PORT:-5434}:5432"]
+    networks: [backend, edge]
   redis:
     ports: ["${REDIS_PORT:-6380}:6379"]
+    networks: [backend, edge]
+  cache:
+    ports: ["${CACHE_PORT:-6381}:6379"]
     networks: [backend, edge]
